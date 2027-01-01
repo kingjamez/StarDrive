@@ -1,0 +1,11 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# PlatformIO build artifacts
+firmware/.pio/
+firmware/.vscode/
+
+# OS & logs
+.DS_Store
+*.log

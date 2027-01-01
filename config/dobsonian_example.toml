@@ -1,0 +1,42 @@
+# StarDrive Dobsonian Telescope Configuration (BTT E3 RRF v1.1 / FYSETC E4 + Raspberry Pi / BTT Pi)
+
+[observer]
+latitude_deg = 39.7392
+longitude_deg = -104.9903
+elevation_m = 1600.0
+
+[calibration]
+# Rough initial guess — StarDrive's 15s 3D plate-solve wiggle overwrites these with exact measured values!
+calibrated = false
+az_steps_per_deg = 3000.0
+alt_steps_per_deg = 3000.0
+az_polarity = 1.0
+alt_polarity = 1.0
+az_backlash_steps = 0.0
+alt_backlash_steps = 0.0
+mount_up_enu = [0.0, 0.0, 1.0]
+base_tilt_deg = 0.0
+axis_orthogonality_deg = 90.0
+
+[goto]
+tolerance_deg = 0.03          # 1.8 arcmin closed-loop GoTo lock
+max_iterations = 5
+max_slew_dps = 6.0
+max_slew_accel_dps2 = 4.0
+max_guide_trim_dps = 0.05     # PHD2 multi-star velocity trim safety cap
+track_watchdog = "StrictFast" # Use "SiderealCoast" for Pi-free iPhone travel mode
+derotator_steps_per_deg = 0.0 # Set > 0 if Axis 2 (Z) drives a field derotator
+
+[[drivers]]
+axis = 0 # Azimuth (X)
+run_ma = 850
+hold_ma = 400
+microsteps = 64
+stealth_chop = true
+
+[[drivers]]
+axis = 1 # Altitude (Y)
+run_ma = 850
+hold_ma = 400
+microsteps = 64
+stealth_chop = true

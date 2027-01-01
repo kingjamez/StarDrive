@@ -1,0 +1,11 @@
+[package]
+name = "stardrive-mount"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+nalgebra.workspace = true
+serde.workspace = true
+stardrive-proto = { path = "../stardrive-proto", default-features = false }

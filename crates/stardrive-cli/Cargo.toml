@@ -1,0 +1,13 @@
+[package]
+name = "stardrive-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+nalgebra.workspace = true
+stardrive-drone = { path = "../stardrive-drone" }
+stardrive-mount = { path = "../stardrive-mount" }
+stardrive-proto = { path = "../stardrive-proto" }

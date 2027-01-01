@@ -1,0 +1,32 @@
+# StarDrive High-Speed Optical Drone Tracker Configuration
+# Sized for DJI Avata 2 (up to 27 m/s = 60 mph @ >= 50 yards -> ~34 deg/s peak angular rate)
+# Recommended hardware: 24V supply + TMC5160/TMC2209 (spreadCycle) + 5:1 GT2 belt low-inertia gimbal
+
+[drone]
+camera_hfov_deg = 32.0
+camera_vfov_deg = 18.0
+az_steps_per_deg = 88.8889    # 200 steps * 32 ustep * 5:1 belt / 360 deg
+alt_steps_per_deg = 88.8889
+az_polarity = 1.0
+alt_polarity = 1.0
+max_vel_dps = 90.0            # >2.5x headroom over full-manual Avata 2!
+kp = 6.5
+kd = 0.12
+k_ff = 0.95                   # World angular velocity feed-forward
+vel_alpha = 0.35
+deadband_deg = 0.08
+max_coast_s = 0.30            # Coast smoothly through brief tree/pole occlusions
+
+[[drivers]]
+axis = 0 # Pan / Azimuth (X)
+run_ma = 1400
+hold_ma = 600
+microsteps = 32
+stealth_chop = false          # spreadCycle for maximum high-RPM torque!
+
+[[drivers]]
+axis = 1 # Tilt / Elevation (Y)
+run_ma = 1400
+hold_ma = 600
+microsteps = 32
+stealth_chop = false

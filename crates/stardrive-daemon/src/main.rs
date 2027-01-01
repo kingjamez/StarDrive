@@ -1,0 +1,450 @@
+//! StarDrive Headless Any-Linux Daemon (`stardrive-daemon`)
+//!
+//! Runs identically on Raspberry Pi 3/4/5, BigTreeTech Pi v1.2.1 (Allwinner H616 ARM64),
+//! x86 Linux mini-PCs, or macOS.
+//!
+//! Connects to any StarDrive MCU board (BTT E3 RRF v1.1 via USB-Serial, FYSETC E4 via USB/UDP,
+//! or built-in `--sim` MockMCU), runs continuous background sidereal tracking & watchdog heartbeats,
+//! and serves a clean REST JSON API (:8080) + Meade LX200 TCP bridge (:4030) for SkySafari/StarTrack!
+
+use anyhow::{Context, Result};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use stardrive_drone::{DroneDetection, DroneTrackTelemetry, DroneTrackerConfig, DroneTrackerController};
+use stardrive_mount::{
+    EquatorialCoord, GotoConfig, GotoPhase, GuideVelocityTrim, MountCalibration, MountController,
+    MountStatus, ObserverLocation,
+};
+use stardrive_proto::{
+    transport::MockTransport, Command, DriverConfig, McuTransport, MockMcu, MockMcuConfig,
+    PongInfo, Response, SerialTransport, Telemetry, UdpTransport, WatchdogMode, MAX_AXES,
+};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tracing::{error, info, warn};
+
+#[derive(Parser, Debug)]
+#[command(name = "stardrive-daemon", about = "StarDrive Klipper-style Az/El mount & drone tracker daemon")]
+struct Args {
+    /// Path to TOML configuration file (optional; defaults to standard Dobsonian settings).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// USB-Serial device path (e.g. /dev/ttyACM0 or /dev/serial/by-id/...).
+    #[arg(long)]
+    serial: Option<String>,
+
+    /// Serial baud rate (default 115200; USB CDC ignores baud and runs at full USB speed).
+    #[arg(long, default_value_t = 115200)]
+    baud: u32,
+
+    /// Wi-Fi UDP MCU address (e.g. 192.168.4.1:4040 for ESP32 FYSETC E4 / MKS TinyBee).
+    #[arg(long)]
+    udp: Option<String>,
+
+    /// Run against the built-in physics-accurate MockMCU simulator (no hardware required!).
+    #[arg(long)]
+    sim: bool,
+
+    /// HTTP REST API bind address (default 0.0.0.0:8080).
+    #[arg(long, default_value = "0.0.0.0:8080")]
+    http: String,
+
+    /// Meade LX200 TCP bridge bind address for SkySafari / StarTrack (default 0.0.0.0:4030).
+    #[arg(long, default_value = "0.0.0.0:4030")]
+    lx200: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DaemonConfigFile {
+    #[serde(default)]
+    observer: ObserverLocation,
+    #[serde(default)]
+    calibration: MountCalibration,
+    #[serde(default)]
+    goto: GotoConfig,
+    #[serde(default)]
+    drone: DroneTrackerConfig,
+    #[serde(default)]
+    drivers: Vec<DriverConfig>,
+}
+
+impl Default for DaemonConfigFile {
+    fn default() -> Self {
+        Self {
+            observer: ObserverLocation::default(),
+            calibration: MountCalibration::default(),
+            goto: GotoConfig::default(),
+            drone: DroneTrackerConfig::default(),
+            drivers: vec![
+                DriverConfig { axis: 0, run_ma: 850, hold_ma: 400, microsteps: 64, stealth_chop: true },
+                DriverConfig { axis: 1, run_ma: 850, hold_ma: 400, microsteps: 64, stealth_chop: true },
+            ],
+        }
+    }
+}
+
+struct SharedState {
+    mcu: Box<dyn McuTransport>,
+    mock_ref: Option<Arc<Mutex<MockMcu>>>,
+    pong: Option<PongInfo>,
+    mount: MountController,
+    drone: DroneTrackerController,
+    pending_guide_trim: GuideVelocityTrim,
+    last_drone_tel: Option<DroneTrackTelemetry>,
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    mcu_info: Option<PongInfo>,
+    mcu_telemetry: Option<Telemetry>,
+    mount: MountStatus,
+    calibration: MountCalibration,
+    drone: Option<DroneTrackTelemetry>,
+}
+
+#[derive(Deserialize)]
+struct EnableReq {
+    enable_mask: u8,
+}
+
+#[derive(Deserialize)]
+struct VelocityReq {
+    vel_sps: [f64; MAX_AXES],
+    #[serde(default)]
+    sidereal_coast: bool,
+}
+
+#[derive(Deserialize)]
+struct MoveRelReq {
+    axis_mask: u8,
+    delta_steps: [i32; MAX_AXES],
+    max_vel_sps: u32,
+    accel_sps2: u32,
+}
+
+#[derive(Deserialize)]
+struct StopReq {
+    #[serde(default)]
+    hard: bool,
+}
+
+#[derive(Deserialize)]
+struct GotoReq {
+    ra_deg: f64,
+    dec_deg: f64,
+}
+
+#[derive(Deserialize)]
+struct PlateSolveReq {
+    ra_deg: f64,
+    dec_deg: f64,
+}
+
+async fn api_status(State(st): State<Arc<Mutex<SharedState>>>) -> Json<StatusResponse> {
+    let mut g = st.lock().unwrap();
+    let mcu_telemetry = match g.mcu.send_command(Command::GetTelemetry) {
+        Ok(Response::Telemetry { telemetry, .. }) => Some(telemetry),
+        _ => None,
+    };
+    Json(StatusResponse {
+        mcu_info: g.pong.clone(),
+        mcu_telemetry,
+        mount: g.mount.status(),
+        calibration: g.mount.calibration.clone(),
+        drone: g.last_drone_tel,
+    })
+}
+
+async fn api_enable(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<EnableReq>,
+) -> StatusCode {
+    let mut g = st.lock().unwrap();
+    match g.mcu.send_command(Command::EnableAxes { enable_mask: req.enable_mask }) {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+async fn api_velocity(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<VelocityReq>,
+) -> StatusCode {
+    let mut g = st.lock().unwrap();
+    let watchdog = if req.sidereal_coast {
+        WatchdogMode::SiderealCoast
+    } else {
+        WatchdogMode::StrictFast
+    };
+    match g.mcu.send_command(Command::SetVelocity { watchdog, vel_sps: req.vel_sps }) {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+async fn api_move_rel(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<MoveRelReq>,
+) -> StatusCode {
+    let mut g = st.lock().unwrap();
+    match g.mcu.send_command(Command::MoveRel {
+        axis_mask: req.axis_mask,
+        delta_steps: req.delta_steps,
+        max_vel_sps: req.max_vel_sps,
+        accel_sps2: req.accel_sps2,
+    }) {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+async fn api_stop(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<StopReq>,
+) -> StatusCode {
+    let mut g = st.lock().unwrap();
+    let SharedState { ref mut mount, ref mut mcu, .. } = *g;
+    match mount.stop(req.hard, mcu.as_mut()) {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+async fn api_mount_goto(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<GotoReq>,
+) -> Result<Json<MountStatus>, StatusCode> {
+    let mut g = st.lock().unwrap();
+    let target = EquatorialCoord::new(req.ra_deg, req.dec_deg);
+    let last_sky = g.mount.status().last_solved_sky;
+    let SharedState { ref mut mount, ref mut mcu, .. } = *g;
+    mount
+        .start_goto(target, last_sky, Utc::now(), mcu.as_mut())
+        .map(Json)
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+async fn api_mount_plate_solve(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<PlateSolveReq>,
+) -> Result<Json<MountStatus>, StatusCode> {
+    let mut g = st.lock().unwrap();
+    let solved = EquatorialCoord::new(req.ra_deg, req.dec_deg);
+    let SharedState { ref mut mount, ref mut mcu, .. } = *g;
+    mount
+        .on_plate_solve(solved, Utc::now(), mcu.as_mut())
+        .map(Json)
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+async fn api_mount_guide_trim(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<GuideVelocityTrim>,
+) -> StatusCode {
+    let mut g = st.lock().unwrap();
+    g.pending_guide_trim = req;
+    StatusCode::OK
+}
+
+async fn api_drone_detection(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<Option<DroneDetection>>,
+) -> Result<Json<DroneTrackTelemetry>, StatusCode> {
+    let mut g = st.lock().unwrap();
+    let now_s = req.map(|d| d.timestamp_s).unwrap_or_else(|| {
+        Utc::now().timestamp_millis() as f64 * 0.001
+    });
+    let SharedState { ref mut drone, ref mut mcu, ref mut last_drone_tel, .. } = *g;
+    match drone.step(now_s, req, mcu.as_mut()) {
+        Ok(tel) => {
+            *last_drone_tel = Some(tel);
+            Ok(Json(tel))
+        }
+        Err(_) => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+fn format_lx200_ra(ra_deg: f64) -> String {
+    let total_s = ((ra_deg.rem_euclid(360.0) / 15.0) * 3600.0).round() as u32 % 86400;
+    format!("{:02}:{:02}:{:02}#", total_s / 3600, (total_s % 3600) / 60, total_s % 60)
+}
+
+fn format_lx200_dec(dec_deg: f64) -> String {
+    let sign = if dec_deg < 0.0 { '-' } else { '+' };
+    let total_s = (dec_deg.abs().min(90.0) * 3600.0).round() as u32;
+    format!("{}{:02}*{:02}:{:02}#", sign, total_s / 3600, (total_s % 3600) / 60, total_s % 60)
+}
+
+async fn run_lx200_server(bind_addr: String, st: Arc<Mutex<SharedState>>) {
+    let Ok(listener) = TcpListener::bind(&bind_addr).await else {
+        warn!("Could not bind LX200 server on {bind_addr}");
+        return;
+    };
+    info!("Meade LX200 bridge listening on {bind_addr} (SkySafari / StarTrack)");
+    while let Ok((mut sock, peer)) = listener.accept().await {
+        let st_c = Arc::clone(&st);
+        tokio::spawn(async move {
+            info!("LX200 client connected: {peer}");
+            let mut buf = [0u8; 256];
+            let mut acc = String::new();
+            while let Ok(n) = sock.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                while let Some(pos) = acc.find('#') {
+                    let cmd = acc[..pos].trim().trim_start_matches(':').to_string();
+                    acc.drain(..=pos);
+                    let reply = {
+                        let g = st_c.lock().unwrap();
+                        let sky = g.mount.status().last_solved_sky.unwrap_or(EquatorialCoord::new(0.0, 0.0));
+                        match cmd.as_str() {
+                            "GVP" => Some("StarDrive#".to_string()),
+                            "GVN" => Some("0.1.0#".to_string()),
+                            "GR" => Some(format_lx200_ra(sky.ra_deg)),
+                            "GD" => Some(format_lx200_dec(sky.dec_deg)),
+                            "Q" => Some(String::new()),
+                            _ => None,
+                        }
+                    };
+                    if let Some(r) = reply {
+                        if !r.is_empty() {
+                            let _ = sock.write_all(r.as_bytes()).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
+        .init();
+
+    let args = Args::parse();
+    let cfg: DaemonConfigFile = if let Some(ref path) = args.config {
+        let txt = std::fs::read_to_string(path)
+            .with_context(|| format!("failed reading config {}", path.display()))?;
+        toml::from_str(&txt).context("invalid TOML config")?
+    } else {
+        DaemonConfigFile::default()
+    };
+
+    let (mut mcu, mock_ref): (Box<dyn McuTransport>, Option<Arc<Mutex<MockMcu>>>) =
+        if let Some(ref path) = args.serial {
+            info!("Opening USB-Serial MCU at {path} @ {} baud...", args.baud);
+            (Box::new(SerialTransport::open(path, args.baud, Duration::from_millis(500))?), None)
+        } else if let Some(ref addr) = args.udp {
+            info!("Connecting to Wi-Fi UDP MCU at {addr}...");
+            (Box::new(UdpTransport::connect(addr, Duration::from_millis(500))?), None)
+        } else {
+            if !args.sim {
+                info!("No --serial or --udp provided; starting with built-in physics MockMCU simulator!");
+            }
+            let mock = Arc::new(Mutex::new(MockMcu::new(MockMcuConfig::default())));
+            (Box::new(MockTransport::new(Arc::clone(&mock))), Some(mock))
+        };
+
+    // Ping MCU & push configured TMC2209/TMC5160 driver parameters
+    let pong = match mcu.send_command(Command::Ping) {
+        Ok(Response::Pong { info, .. }) => {
+            info!(
+                "MCU Online: {} (fw {}.{}, ISR {} Hz, {} axes)",
+                info.board_name(),
+                info.fw_major,
+                info.fw_minor,
+                info.isr_tick_hz,
+                info.axis_count
+            );
+            Some(info)
+        }
+        other => {
+            warn!("Initial MCU ping returned: {other:?}");
+            None
+        }
+    };
+
+    for drv in &cfg.drivers {
+        if let Err(e) = mcu.send_command(Command::ConfigDriver(*drv)) {
+            warn!("Failed configuring driver axis {}: {e}", drv.axis);
+        }
+    }
+
+    let state = Arc::new(Mutex::new(SharedState {
+        mcu,
+        mock_ref,
+        pong,
+        mount: MountController::new(cfg.observer, cfg.calibration, cfg.goto),
+        drone: DroneTrackerController::new(cfg.drone),
+        pending_guide_trim: GuideVelocityTrim::default(),
+        last_drone_tel: None,
+    }));
+
+    // Background 5 Hz loop: steps MockMCU (if --sim), polls slew completion, and updates continuous sidereal tracking!
+    let bg_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            interval.tick().await;
+            let mut g = bg_state.lock().unwrap();
+            if let Some(ref mock) = g.mock_ref {
+                mock.lock().unwrap().step_time(0.2);
+            }
+            let phase = g.mount.status().phase;
+            let trim = g.pending_guide_trim;
+            g.pending_guide_trim = GuideVelocityTrim::default();
+            let SharedState { ref mut mount, ref mut mcu, .. } = *g;
+            match phase {
+                GotoPhase::Slewing => {
+                    let _ = mount.poll_slew_complete(mcu.as_mut());
+                }
+                GotoPhase::Tracking => {
+                    if let Err(e) = mount.tick_tracking(Utc::now(), trim, mcu.as_mut()) {
+                        error!("Tracking tick error: {e}");
+                    }
+                }
+                _ => {
+                    let _ = mcu.send_command(Command::Heartbeat);
+                }
+            }
+        }
+    });
+
+    // Optional Meade LX200 TCP server for SkySafari / StarTrack
+    let lx_state = Arc::clone(&state);
+    let lx_addr = args.lx200.clone();
+    tokio::spawn(async move {
+        run_lx200_server(lx_addr, lx_state).await;
+    });
+
+    let app = Router::new()
+        .route("/api/status", get(api_status))
+        .route("/api/enable", post(api_enable))
+        .route("/api/velocity", post(api_velocity))
+        .route("/api/move_rel", post(api_move_rel))
+        .route("/api/stop", post(api_stop))
+        .route("/api/mount/goto", post(api_mount_goto))
+        .route("/api/mount/plate_solve", post(api_mount_plate_solve))
+        .route("/api/mount/guide_trim", post(api_mount_guide_trim))
+        .route("/api/drone/detection", post(api_drone_detection))
+        .with_state(state);
+
+    info!("StarDrive REST API listening on http://{}", args.http);
+    let listener = TcpListener::bind(&args.http).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
