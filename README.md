@@ -60,6 +60,17 @@ pio run -e btt_e3_rrf
 ```
 Copy `firmware/.pio/build/btt_e3_rrf/firmware.bin` to the root of a **FAT32 microSD card**, insert into the BTT E3 RRF, and power-cycle (the 32 KiB bootloader flashes automatically and renames it `FIRMWARE.CUR`).
 
+#### OnStep MaxESP4 (Standard ESP32 PCB — 100% Reversible OnStepX Backup + Flash!)
+Before flashing StarDrive onto your MaxESP4, dump your complete working 4 MB OnStepX flash + NVS settings:
+```bash
+# 1. Backup existing OnStepX + settings (restore anytime with `write_flash 0x0 maxesp4_onstepx_backup.bin`)
+python3 ~/.platformio/packages/tool-esptoolpy/esptool.py --port /dev/cu.usbserial-* read_flash 0x0 0x400000 maxesp4_onstepx_backup.bin
+
+# 2. Flash StarDrive (USB-Serial + Wi-Fi SoftAP `StarDrive-MaxESP4` / `stardrive` :4040)
+cd firmware
+pio run -e maxesp4 -t upload
+```
+
 #### FYSETC E4 v1.0 (ESP32 — USB Flash + Wi-Fi SoftAP `StarDrive-E4` / `stardrive`)
 ```bash
 cd firmware

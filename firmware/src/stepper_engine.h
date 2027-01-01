@@ -231,6 +231,10 @@ struct StepperEngine {
                     continue;
                 }
                 board_fast_dir_write(i, !a.invert_dir);
+#if defined(STARDRIVE_SHARED_DIR) && STARDRIVE_SHARED_DIR
+                // TMC2209 requires >= 20 ns DIR-to-STEP setup; tiny delay ensures shared DIR settles cleanly
+                __asm__ __volatile__("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop");
+#endif
                 board_fast_step_high(i);
                 a.step_pulse_active = true;
                 a.pos_steps++;
@@ -246,6 +250,9 @@ struct StepperEngine {
                     continue;
                 }
                 board_fast_dir_write(i, a.invert_dir);
+#if defined(STARDRIVE_SHARED_DIR) && STARDRIVE_SHARED_DIR
+                __asm__ __volatile__("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop");
+#endif
                 board_fast_step_high(i);
                 a.step_pulse_active = true;
                 a.pos_steps--;

@@ -1,8 +1,9 @@
 # StarDrive — Morning Bench Checkout Checklist (BTT E3 RRF v1.1 + Linux SBC)
 
-## 1. OnStep Box Inspection (Before Any Dobsonian Changes)
-- [ ] Open Dobsonian OnStep box and note exact controller board (Teensy 3.2/3.6/4.0/4.1 vs ESP32), stepper drivers, motor current, and supply voltage (`12V` vs `24V`).
-- [ ] Note rough Dobsonian mechanical gear ratio (worm/belt/friction) for Az and Alt.
+## 1. OnStep Box Inspection (Confirmed: Standard MaxESP4!)
+- [x] Identified Dobsonian OnStep board: **Standard MaxESP4** (ESP32S, 4× TMC2209 UART on `TX=GPIO4 / RX=GPIO39`, `STEP/DIR`: Az `18/0`, Alt `27/26`, Rot `2/15`, Foc `19/15`, shared `EN=5`).
+- [ ] Before flashing StarDrive onto MaxESP4, save a 1:1 4 MB backup of your working OnStepX flash (`esptool.py read_flash 0x0 0x400000 maxesp4_onstepx_backup.bin`).
+- [ ] Note rough Dobsonian mechanical gear ratio (worm/belt/friction) and supply voltage (`12V` vs `24V`).
 
 ## 2. BigTreeTech E3 RRF v1.1 Bench Bring-Up
 - [ ] Copy compiled `firmware/.pio/build/btt_e3_rrf/firmware.bin` onto a FAT32 microSD card.

@@ -129,6 +129,7 @@ impl PongInfo {
             2 => "FYSETC E4 v1.0 (ESP32)",
             3 => "MKS TinyBee (ESP32)",
             4 => "BigTreeTech SKR Pico (RP2040)",
+            5 => "OnStep MaxESP4 (ESP32)",
             99 => "StarDrive Physics MockMCU",
             _ => "Unknown StarDrive MCU",
         }
