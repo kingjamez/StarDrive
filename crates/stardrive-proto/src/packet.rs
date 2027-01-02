@@ -344,6 +344,16 @@ impl Command {
 }
 
 impl Response {
+    pub fn seq(&self) -> u8 {
+        match *self {
+            Response::Ack { seq, .. }
+            | Response::Pong { seq, .. }
+            | Response::Telemetry { seq, .. }
+            | Response::TmcReg { seq, .. }
+            | Response::Error { seq, .. } => seq,
+        }
+    }
+
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(48);
         buf.push(PROTOCOL_VERSION);

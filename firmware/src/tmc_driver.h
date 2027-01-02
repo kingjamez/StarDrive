@@ -129,28 +129,54 @@ static void tmc_configure_axis(
 
     bool vsense = (!is_5160) && (run_ma <= 1050);
     float rsense = is_5160 ? 0.075f : STARDRIVE_TMC_RSENSE_OHM;
-    uint8_t irun = tmc_ma_to_cs(run_ma, vsense, rsense, !is_5160);
-    uint8_t ihold = tmc_ma_to_cs(hold_ma, vsense, rsense, !is_5160);
     uint8_t mres = tmc_microsteps_to_mres(microsteps);
 
-    // GCONF (0x00): bit 2 = en_pwm_mode (1 = stealthChop on TMC2130/TMC5160)
-    uint32_t gconf = stealth_chop ? (1UL << 2) : 0UL;
+    uint8_t irun = 0;
+    uint8_t ihold = 0;
+    if (is_5160) {
+        // TMC5160: use GLOBAL_SCALER (0x0B) so IRUN stays high (~28/31) for 4x finer microstep sine resolution!
+        float i_fs_ma = (325.0f / rsense) * 0.70710678f; // ~3064 mA for 0.075 ohm
+        float gs_f = 256.0f * ((float)run_ma / (i_fs_ma * (29.0f / 32.0f)));
+        int gs = (int)(gs_f + 0.5f);
+        if (gs < 32) gs = 32;
+        uint8_t gs_reg = (gs >= 256) ? 0 : (uint8_t)gs;
+        float eff_gs = (gs_reg == 0) ? 256.0f : (float)gs_reg;
+        float scale_ma = i_fs_ma * (eff_gs / 256.0f);
+        int ir = (int)(((float)run_ma / scale_ma) * 32.0f - 0.5f);
+        int ih = (int)(((float)hold_ma / scale_ma) * 32.0f - 0.5f);
+        if (ir < 1) ir = 1;
+        if (ir > 31) ir = 31;
+        if (ih < 0) ih = 0;
+        if (ih > 31) ih = 31;
+        irun = (uint8_t)ir;
+        ihold = (uint8_t)ih;
+        tmc_spi_write_reg(axis, 0x0B, (uint32_t)gs_reg);
+        // Clear sticky GSTAT flags (reset / uv_cp)
+        tmc_spi_write_reg(axis, 0x01, 0x07UL);
+    } else {
+        irun = tmc_ma_to_cs(run_ma, vsense, rsense, true);
+        ihold = tmc_ma_to_cs(hold_ma, vsense, rsense, true);
+    }
+
+    // GCONF (0x00): bit 0 = recalibrate, bit 2 = en_pwm_mode (1 = stealthChop on TMC2130/TMC5160)
+    uint32_t gconf = stealth_chop ? ((1UL << 2) | 1UL) : 1UL;
     tmc_spi_write_reg(axis, 0x00, gconf);
 
     // IHOLD_IRUN (0x10): IHOLD[4:0], IRUN[12:8], IHOLDDELAY[19:16]=6
     uint32_t ihold_irun = (uint32_t)ihold | ((uint32_t)irun << 8) | (6UL << 16);
     tmc_spi_write_reg(axis, 0x10, ihold_irun);
 
-    // TPOWERDOWN (0x11) & TPWMTHRS (0x13)
+    // TPOWERDOWN (0x11) = 10, TPWMTHRS (0x13) = 0 (stay in whisper-quiet stealthChop across all speeds!)
     tmc_spi_write_reg(axis, 0x11, 10UL);
-    tmc_spi_write_reg(axis, 0x13, 500UL);
+    tmc_spi_write_reg(axis, 0x13, 0UL);
+    tmc_spi_write_reg(axis, 0x15, 0UL); // THIGH = 0
 
-    // PWMCONF (0x70): Trinamic datasheet defaults for smooth stealthChop
-    uint32_t pwmconf = is_5160 ? 0xC40C001EUL : 0x00050480UL;
+    // PWMCONF (0x70): 35.1 kHz ultrasonic PWM (pwm_freq=1), autoscale+autograd, seeded grad/ofs
+    uint32_t pwmconf = is_5160 ? 0xC40D0E24UL : 0x00050480UL;
     tmc_spi_write_reg(axis, 0x70, pwmconf);
 
-    // CHOPCONF (0x6C): toff=4, hstrt=5, hend=0, tbl=2, vsense (bit 17), mres[27:24], intpol=1 (bit 28)
-    uint32_t chopconf = 4UL | (5UL << 4) | (2UL << 15) | ((uint32_t)mres << 24) | (1UL << 28);
+    // CHOPCONF (0x6C): toff=3, hstrt=4, hend=1, tbl=2 (36 clk), vsense (bit 17), mres[27:24], intpol=1 (bit 28)
+    uint32_t chopconf = 3UL | (4UL << 4) | (4UL << 7) | (2UL << 15) | ((uint32_t)mres << 24) | (1UL << 28);
     if (vsense) chopconf |= (1UL << 17);
     tmc_spi_write_reg(axis, 0x6C, chopconf);
 }

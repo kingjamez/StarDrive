@@ -124,9 +124,9 @@ impl McuTransport for SerialTransport {
                         frame_buf.push(0x00);
                         match deframe_packet(&frame_buf).and_then(|p| Response::decode_payload(&p))
                         {
-                            Ok(rsp) => return Ok(rsp),
-                            Err(_) => {
-                                // Discard stray pre-sync / boot-banner garbage and keep scanning.
+                            Ok(rsp) if rsp.seq() == self.seq => return Ok(rsp),
+                            Ok(_) | Err(_) => {
+                                // Discard stale/duplicate seq or pre-sync boot garbage and keep scanning.
                                 frame_buf.clear();
                                 continue;
                             }
