@@ -26,10 +26,13 @@
   static volatile bool      g_ble_connected = false;
   static volatile bool      g_ble_needs_restart_adv = false;
 
-  // Lock-free single-slot Core 0 (BLE) -> Core 1 (loop) mailbox
-  static uint8_t            g_ble_rx_buf[160];
-  static volatile size_t    g_ble_rx_len = 0;
-  static volatile bool      g_ble_rx_ready = false;
+  // Lock-free 8-slot SPSC ring buffer: Core 0 (BLE onWrite) -> Core 1 (loop)
+  // Prevents dropping back-to-back commands (e.g. ConfigDriver(0) + ConfigDriver(1) + EnableAxes)!
+  static const uint8_t      SD_BLE_Q_SLOTS = 8;
+  static uint8_t            g_ble_q_buf[SD_BLE_Q_SLOTS][160];
+  static uint16_t           g_ble_q_len[SD_BLE_Q_SLOTS];
+  static volatile uint8_t   g_ble_q_head = 0;
+  static volatile uint8_t   g_ble_q_tail = 0;
 
   class StarDriveBleServerCallbacks : public BLEServerCallbacks {
       void onConnect(BLEServer* /*pServer*/) override {
@@ -44,11 +47,13 @@
   class StarDriveBleRxCallbacks : public BLECharacteristicCallbacks {
       void onWrite(BLECharacteristic* pCharacteristic) override {
           std::string val = pCharacteristic->getValue();
-          if (val.empty() || val.size() > sizeof(g_ble_rx_buf)) return;
-          if (g_ble_rx_ready) return;
-          memcpy(g_ble_rx_buf, val.data(), val.size());
-          g_ble_rx_len = val.size();
-          g_ble_rx_ready = true;
+          if (val.empty() || val.size() > 160) return;
+          uint8_t head = g_ble_q_head;
+          uint8_t next = (uint8_t)((head + 1) % SD_BLE_Q_SLOTS);
+          if (next == g_ble_q_tail) return; // queue full
+          memcpy(g_ble_q_buf[head], val.data(), val.size());
+          g_ble_q_len[head] = (uint16_t)val.size();
+          g_ble_q_head = next;
       }
   };
 
@@ -343,12 +348,13 @@ void loop() {
         g_ble_needs_restart_adv = false;
         BLEDevice::startAdvertising();
     }
-    if (g_ble_rx_ready) {
+    while (g_ble_q_tail != g_ble_q_head) {
+        uint8_t tail = g_ble_q_tail;
         uint8_t local_rx[160];
-        size_t local_len = g_ble_rx_len;
+        size_t local_len = g_ble_q_len[tail];
         if (local_len > sizeof(local_rx)) local_len = sizeof(local_rx);
-        memcpy(local_rx, g_ble_rx_buf, local_len);
-        g_ble_rx_ready = false;
+        memcpy(local_rx, g_ble_q_buf[tail], local_len);
+        g_ble_q_tail = (uint8_t)((tail + 1) % SD_BLE_Q_SLOTS);
 
         const uint8_t* ptr = local_rx;
         while (local_len > 0 && ptr[0] == 0x00) {
