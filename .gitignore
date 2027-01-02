@@ -2,9 +2,10 @@
 /target
 **/*.rs.bk
 
-# PlatformIO build artifacts
+# PlatformIO build artifacts & local flash backups
 firmware/.pio/
 firmware/.vscode/
+backups/*.bin
 
 # OS & logs
 .DS_Store

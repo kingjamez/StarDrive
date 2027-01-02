@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::io::{Read, Write};
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub trait McuTransport: Send {
     fn send_command(&mut self, cmd: Command) -> Result<Response>;
@@ -74,6 +74,7 @@ impl McuTransport for UdpTransport {
 #[cfg(feature = "serial")]
 pub struct SerialTransport {
     port: Box<dyn serialport::SerialPort>,
+    timeout: Duration,
     seq: u8,
 }
 
@@ -84,7 +85,12 @@ impl SerialTransport {
             .timeout(timeout)
             .open()
             .with_context(|| format!("failed to open serial port {path} @ {baud}"))?;
-        Ok(Self { port, seq: 0 })
+        let _ = port.clear(serialport::ClearBuffer::Input);
+        Ok(Self {
+            port,
+            timeout,
+            seq: 0,
+        })
     }
 }
 
@@ -93,13 +99,22 @@ impl McuTransport for SerialTransport {
     fn send_command(&mut self, cmd: Command) -> Result<Response> {
         self.seq = self.seq.wrapping_add(1);
         let framed = frame_packet(&cmd.encode_payload(self.seq));
+
+        // Drain any stale RX bytes (e.g. ESP32 ROM boot banner) and prepend a 0x00
+        // delimiter so the MCU resets any partial RX garbage cleanly.
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        self.port.write_all(&[0x00])?;
         self.port.write_all(&framed)?;
         self.port.flush()?;
 
-        // Read until trailing 0x00 COBS delimiter
+        // Read until we decode a valid COBS response frame or hit the overall timeout.
+        let deadline = Instant::now() + self.timeout;
         let mut frame_buf = Vec::with_capacity(96);
         let mut byte = [0u8; 1];
         loop {
+            if Instant::now() >= deadline {
+                bail!("serial timeout waiting for valid COBS response from MCU");
+            }
             match self.port.read(&mut byte) {
                 Ok(1) => {
                     if byte[0] == 0x00 {
@@ -107,18 +122,24 @@ impl McuTransport for SerialTransport {
                             continue; // skip leading idle 0x00
                         }
                         frame_buf.push(0x00);
-                        break;
+                        match deframe_packet(&frame_buf).and_then(|p| Response::decode_payload(&p))
+                        {
+                            Ok(rsp) => return Ok(rsp),
+                            Err(_) => {
+                                // Discard stray pre-sync / boot-banner garbage and keep scanning.
+                                frame_buf.clear();
+                                continue;
+                            }
+                        }
                     }
                     frame_buf.push(byte[0]);
                     if frame_buf.len() > 256 {
-                        bail!("serial frame overflow (>256 bytes without delimiter)");
+                        frame_buf.clear();
                     }
                 }
                 Ok(_) => bail!("serial EOF waiting for MCU"),
                 Err(e) => return Err(e).context("serial timeout waiting for MCU"),
             }
         }
-        let payload = deframe_packet(&frame_buf)?;
-        Response::decode_payload(&payload)
     }
 }
