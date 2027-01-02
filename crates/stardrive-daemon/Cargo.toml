@@ -3,6 +3,15 @@ name = "stardrive-daemon"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["mode5-solver"]
+mode5-solver = [
+    "dep:startrack-catalog",
+    "dep:startrack-core",
+    "dep:startrack-solver",
+    "dep:startrack-vision",
+]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -18,4 +27,9 @@ stardrive-proto = { path = "../stardrive-proto" }
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true }
+
+startrack-catalog = { path = "../../../StarTrack/crates/startrack-catalog", optional = true }
+startrack-core = { path = "../../../StarTrack/crates/startrack-core", optional = true }
+startrack-solver = { path = "../../../StarTrack/crates/startrack-solver", optional = true }
+startrack-vision = { path = "../../../StarTrack/crates/startrack-vision", optional = true }

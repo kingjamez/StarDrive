@@ -39,11 +39,10 @@
     border: 1px solid var(--border); background: var(--bg); color: var(--fg);
   }
   .pill.good { border-color: var(--good); color: var(--good); }
-  .pill.warn { border-color: var(--accent); color: var(--accent); }
   .spacer { flex: 1; }
   button, select, input {
     font-family: inherit; color: var(--fg); background: var(--bg);
-    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
     font-size: 12px; font-weight: 700; cursor: pointer;
   }
   button:active { transform: scale(0.97); }
@@ -54,16 +53,16 @@
     background: #b91c1c; border-color: #ef4444; color: #fff; font-weight: 900; padding: 8px 16px;
   }
   .grid {
-    display: grid; grid-template-columns: 1.15fr 1fr; gap: 10px; padding: 10px;
+    display: grid; grid-template-columns: 1.2fr 1fr; gap: 10px; padding: 10px;
   }
   @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    padding: 10px; display: flex; flex-direction: column; gap: 9px;
+    padding: 10px; display: flex; flex-direction: column; gap: 8px;
   }
   .card-title {
-    display: flex; align-items: center; justify-content: space-between;
-    font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px;
   }
   .viewport {
     position: relative; width: 100%; aspect-ratio: 4/3; background: #000;
@@ -73,29 +72,39 @@
     position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
   }
   .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-  .row > * { flex: 1; min-width: 72px; }
+  .row > * { flex: 1; min-width: 68px; }
   .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
   .stat {
     background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
     padding: 6px 8px; text-align: center;
   }
   .stat .k { font-size: 10px; color: var(--dim); }
-  .stat .v { font-size: 14px; font-weight: 800; margin-top: 2px; }
+  .stat .v { font-size: 13px; font-weight: 800; margin-top: 2px; }
   canvas.graph {
-    width: 100%; height: 112px; background: #000; border: 1px solid var(--border); border-radius: 8px;
+    width: 100%; height: 106px; background: #000; border: 1px solid var(--border); border-radius: 8px;
   }
   .pad {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; max-width: 280px; margin: 0 auto;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; max-width: 270px; margin: 0 auto;
   }
-  .pad button { padding: 14px 6px; font-size: 13px; }
+  .pad button { padding: 13px 6px; font-size: 13px; }
   .small { font-size: 11px; color: var(--dim); }
+  .cat-list {
+    max-height: 145px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg);
+  }
+  .cat-item {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 7px 9px; border-bottom: 1px solid rgba(255,255,255,0.06);
+    cursor: pointer; font-size: 12px;
+  }
+  .cat-item:hover { background: rgba(255,255,255,0.06); }
 </style>
 </head>
 <body>
   <div class="topbar">
     <span class="brand">STARDRIVE</span>
     <span id="modeBadge" class="pill good">MODE 4/5</span>
-    <span id="mcuBadge" class="pill">MCU: ...</span>
+    <span id="solverBadge" class="pill">SOLVER: ...</span>
     <span id="phaseBadge" class="pill">IDLE</span>
     <span id="rmsBadge" class="pill">RMS: --</span>
     <span class="spacer"></span>
@@ -104,13 +113,14 @@
   </div>
 
   <div class="grid">
-    <!-- LEFT COLUMN: Dual Camera Live View + PHD2 Multi-Star Guiding Graph -->
+    <!-- LEFT COLUMN: Guide Cam / Wide Cam / Live Star Map + PHD2 Guiding Graph -->
     <div class="card">
       <div class="card-title">
-        <span id="camViewLabel">Guide Camera (Multi-Star Autoguider)</span>
-        <div style="display:flex;gap:6px">
-          <button id="btnViewGuide" class="primary" onclick="setPreview('guide')">Guide Cam</button>
-          <button id="btnViewWide" onclick="setPreview('wide')">Wide Cam</button>
+        <span id="camViewLabel">Guide Camera (Multi-Star)</span>
+        <div style="display:flex;gap:5px">
+          <button id="btnViewGuide" class="primary" onclick="setPreview('guide')">Guide</button>
+          <button id="btnViewWide" onclick="setPreview('wide')">Wide</button>
+          <button id="btnViewMap" onclick="setPreview('map')">Star Map</button>
         </div>
       </div>
 
@@ -119,42 +129,56 @@
         <canvas id="starOverlay" width="640" height="480"></canvas>
       </div>
 
+      <div id="mapControls" class="row" style="display:none">
+        <span class="small" style="flex:0 0 auto">Map FOV:</span>
+        <input id="mapFovSlider" type="range" min="0.8" max="20" step="0.2" value="4.2"/>
+        <span id="mapFovLbl" class="small" style="flex:0 0 46px;text-align:right">4.2°</span>
+        <select id="epSel" style="flex:0 0 112px">
+          <option value="32,52">32mm 52°</option>
+          <option value="25,68" selected>25mm 68°</option>
+          <option value="14,82">14mm 82°</option>
+          <option value="9,68">9mm 68°</option>
+        </select>
+      </div>
+
       <div class="stat-grid">
         <div class="stat"><div class="k">LOCKED STARS</div><div id="stStars" class="v">0</div></div>
         <div class="stat"><div class="k">TOTAL RMS</div><div id="stRms" class="v">--</div></div>
         <div class="stat"><div class="k">DEROTATOR ERR</div><div id="stRot" class="v">--</div></div>
       </div>
 
-      <canvas id="guideGraph" class="graph" width="520" height="112"></canvas>
+      <canvas id="guideGraph" class="graph" width="520" height="106"></canvas>
 
       <div class="row">
-        <button class="good" onclick="autoStartGuider()">Auto-Cal &amp; Lock Guider</button>
-        <button onclick="lockGuiderOnly()">Lock Current Stars</button>
-        <button onclick="stopGuider()">Stop Guider</button>
+        <button class="good" onclick="autoCalGuider()">Auto-Cal OAG (Nudge)</button>
+        <button onclick="lockGuiderOnly()">Lock Stars</button>
+        <button onclick="stopGuider()">Stop Guide</button>
+        <button class="primary" onclick="solveWideNow()">Solve Wide</button>
       </div>
 
-      <div class="small" id="camStatus">Discovering RPi IMX296 CSI, ZWO ASI, SVBONY &amp; Sim cameras...</div>
+      <div class="small" id="camStatus">Initializing StarDrive Mode 4/5...</div>
     </div>
 
-    <!-- RIGHT COLUMN: Target GoTo, Dual Camera Assignment, Slew Pad & Aux -->
+    <!-- RIGHT COLUMN: Offline Catalog GoTo, Slew Pad & Camera Assignment -->
     <div style="display:flex;flex-direction:column;gap:10px">
       <div class="card">
         <div class="card-title">
-          <span>Target GoTo &amp; Self-Refining Mount</span>
-          <span id="refineTag" class="small">Refinements: 0</span>
+          <span>Offline Catalog &amp; Self-Refining GoTo</span>
+          <span id="refineTag" class="small">Refined: 0</span>
         </div>
 
         <div class="row">
-          <button onclick="gotoTarget(83.82, -5.39, 'M42')">M42 Orion</button>
-          <button onclick="gotoTarget(10.68, 41.27, 'M31')">M31</button>
-          <button onclick="gotoTarget(56.75, 24.12, 'M45')">M45</button>
-          <button onclick="gotoTarget(250.42, 36.46, 'M13')">M13</button>
+          <input id="catSearch" type="text" placeholder="Search M42, Jupiter, NGC 7000, Vega..." oninput="searchCatalog()"/>
+          <button style="flex:0 0 92px" onclick="toggleAboveHorizon()" id="btnHorizon">Above 2°</button>
         </div>
+        <div id="catList" class="cat-list"></div>
+
         <div class="row">
           <input id="inRa" type="number" step="0.01" value="83.82" placeholder="RA deg"/>
           <input id="inDec" type="number" step="0.01" value="-5.39" placeholder="Dec deg"/>
           <button class="primary" onclick="gotoCustom()">GoTo RA/Dec</button>
         </div>
+
         <div class="stat-grid">
           <div class="stat"><div class="k">AZ POS</div><div id="stAzPos" class="v">0</div></div>
           <div class="stat"><div class="k">ALT POS</div><div id="stAltPos" class="v">0</div></div>
@@ -193,21 +217,21 @@
 
       <div class="card">
         <div class="card-title">
-          <span>Mode 4 / Mode 5 Camera Slots (IMX296 · ZWO ASI · SVBONY)</span>
+          <span>Camera Slots (IMX296 · ZWO ASI · SVBONY)</span>
           <button onclick="refreshCameras()">Rescan</button>
         </div>
         <div class="row">
-          <span class="small" style="flex:0 0 84px">Guide Cam:</span>
+          <span class="small" style="flex:0 0 76px">Guide Cam:</span>
           <select id="selGuide"></select>
-          <button class="primary" style="flex:0 0 70px" onclick="assignCam('guide')">Set</button>
+          <button class="primary" style="flex:0 0 64px" onclick="assignCam('guide')">Set</button>
         </div>
         <div class="row">
-          <span class="small" style="flex:0 0 84px">Wide Cam:</span>
+          <span class="small" style="flex:0 0 76px">Wide Cam:</span>
           <select id="selWide"></select>
-          <button class="primary" style="flex:0 0 70px" onclick="assignCam('wide')">Set</button>
+          <button class="primary" style="flex:0 0 64px" onclick="assignCam('wide')">Set</button>
         </div>
         <div class="row">
-          <span class="small" style="flex:0 0 84px">Exp / Gain:</span>
+          <span class="small" style="flex:0 0 76px">Exp/Gain:</span>
           <input id="inExpMs" type="number" value="500" min="5" max="10000"/>
           <input id="inGain" type="number" value="220" min="0" max="600"/>
         </div>
@@ -219,11 +243,15 @@
 let activePreview = 'guide';
 let motorsEnabled = false;
 let nightRed = true;
-let lastStatus = null;
+let aboveHorizonOnly = true;
 
 const slewSlider = document.getElementById('slewSps');
 slewSlider.addEventListener('input', () => {
   document.getElementById('slewLbl').textContent = slewSlider.value + ' sps';
+});
+const mapFovSlider = document.getElementById('mapFovSlider');
+mapFovSlider.addEventListener('input', () => {
+  document.getElementById('mapFovLbl').textContent = Number(mapFovSlider.value).toFixed(1) + '°';
 });
 
 function toggleTheme() {
@@ -231,12 +259,17 @@ function toggleTheme() {
   document.body.classList.toggle('day', !nightRed);
 }
 
-function setPreview(role) {
-  activePreview = role;
-  document.getElementById('btnViewGuide').classList.toggle('primary', role === 'guide');
-  document.getElementById('btnViewWide').classList.toggle('primary', role === 'wide');
+function setPreview(mode) {
+  activePreview = mode;
+  document.getElementById('btnViewGuide').classList.toggle('primary', mode === 'guide');
+  document.getElementById('btnViewWide').classList.toggle('primary', mode === 'wide');
+  document.getElementById('btnViewMap').classList.toggle('primary', mode === 'map');
+  document.getElementById('mapControls').style.display = mode === 'map' ? 'flex' : 'none';
+  document.getElementById('camImg').style.display = mode === 'map' ? 'none' : 'block';
   document.getElementById('camViewLabel').textContent =
-    role === 'guide' ? 'Guide Camera (Multi-Star Autoguider)' : 'Wide Camera (Mode 5 Plate Solver)';
+    mode === 'guide' ? 'Guide Camera (Multi-Star)'
+    : mode === 'wide' ? 'Wide Camera (Mode 5 Solver)'
+    : 'Live Star Map & Red Eyepiece Circle';
 }
 
 async function apiPost(path, body) {
@@ -262,38 +295,65 @@ async function slew(azSign, altSign) {
   await apiPost('/api/velocity', { vel_sps: [azSign * v, altSign * v, 0, 0], sidereal_coast: false });
 }
 
-async function stopSlew() {
-  await apiPost('/api/stop', { hard: false });
-}
+async function stopSlew() { await apiPost('/api/stop', { hard: false }); }
 
 async function nudgeAux(axis, delta) {
-  const deltas = [0, 0, 0, 0];
-  deltas[axis] = delta;
+  const deltas = [0, 0, 0, 0]; deltas[axis] = delta;
   await apiPost('/api/move_rel', { axis_mask: (1 << axis), delta_steps: deltas, max_vel_sps: 1200, accel_sps2: 2400 });
 }
 
-async function gotoTarget(ra, dec, name) {
-  document.getElementById('inRa').value = ra;
-  document.getElementById('inDec').value = dec;
+async function gotoTarget(ra, dec) {
+  document.getElementById('inRa').value = ra.toFixed(3);
+  document.getElementById('inDec').value = dec.toFixed(3);
   await apiPost('/api/mount/goto', { ra_deg: ra, dec_deg: dec });
 }
 
 async function gotoCustom() {
-  const ra = Number(document.getElementById('inRa').value);
-  const dec = Number(document.getElementById('inDec').value);
-  await apiPost('/api/mount/goto', { ra_deg: ra, dec_deg: dec });
+  await gotoTarget(Number(document.getElementById('inRa').value), Number(document.getElementById('inDec').value));
 }
 
-async function autoStartGuider() {
-  await apiPost('/api/guider/autostart', {});
+async function autoCalGuider() {
+  document.getElementById('camStatus').textContent = 'Running 2-axis OAG/finder nudge calibration...';
+  const res = await apiPost('/api/guider/auto_calibrate', {});
+  if (res && res.arcsec_per_px) {
+    document.getElementById('camStatus').textContent =
+      `Calibrated ✓ ${res.arcsec_per_px.toFixed(2)}"/px | angle ${res.camera_angle_deg.toFixed(1)}° | ${res.mirrored_parity ? 'Mirrored OAG' : 'Direct'}`;
+  }
 }
 
-async function lockGuiderOnly() {
-  await apiPost('/api/guider/lock_live', {});
+async function lockGuiderOnly() { await apiPost('/api/guider/lock_live', {}); }
+async function stopGuider() { await apiPost('/api/guider/stop', {}); }
+
+async function solveWideNow() {
+  document.getElementById('camStatus').textContent = 'Running offline 4-star plate solve on Wide Camera...';
+  const res = await apiPost('/api/mount/solve_wide', {});
+  if (res && res.message) document.getElementById('camStatus').textContent = res.message;
 }
 
-async function stopGuider() {
-  await apiPost('/api/guider/stop', {});
+function toggleAboveHorizon() {
+  aboveHorizonOnly = !aboveHorizonOnly;
+  document.getElementById('btnHorizon').textContent = aboveHorizonOnly ? 'Above 2°' : 'All Sky';
+  searchCatalog();
+}
+
+async function searchCatalog() {
+  const q = encodeURIComponent(document.getElementById('catSearch').value || '');
+  const r = await fetch(`/api/catalog?q=${q}&above_horizon=${aboveHorizonOnly ? 1 : 0}`);
+  if (!r.ok) return;
+  const items = await r.json();
+  const list = document.getElementById('catList');
+  list.innerHTML = '';
+  if (!items.length) {
+    list.innerHTML = '<div class="cat-item"><span class="small">No catalog entries (pass --stdb for full offline catalog)</span></div>';
+    return;
+  }
+  for (const it of items.slice(0, 40)) {
+    const div = document.createElement('div');
+    div.className = 'cat-item';
+    div.innerHTML = `<span><b>${it.id}</b> ${it.name} <span class="small">(${it.kind})</span></span><span class="small">Alt ${it.alt_deg.toFixed(0)}° · mag ${it.mag.toFixed(1)}</span>`;
+    div.onclick = () => gotoTarget(it.ra_deg, it.dec_deg);
+    list.appendChild(div);
+  }
 }
 
 async function refreshCameras() {
@@ -314,18 +374,14 @@ async function refreshCameras() {
   fill('selGuide', d.guide_camera_id || '');
   fill('selWide', d.wide_camera_id || '');
   document.getElementById('modeBadge').textContent = d.wide_camera_id ? 'MODE 5 (DUAL CAM)' : 'MODE 4 (GUIDE CAM)';
-  document.getElementById('camStatus').textContent =
-    `Found ${d.discovered.length} camera(s) | Guide: ${d.guide_camera_id || 'none'} | Wide: ${d.wide_camera_id || 'iPhone/none'}`;
 }
 
 async function assignCam(role) {
   const id = document.getElementById(role === 'guide' ? 'selGuide' : 'selWide').value;
   await apiPost('/api/cameras/assign', {
-    role,
-    camera_id: id,
+    role, camera_id: id,
     exposure_ms: Number(document.getElementById('inExpMs').value) || 500,
-    gain: Number(document.getElementById('inGain').value) || 220,
-    bin: 1
+    gain: Number(document.getElementById('inGain').value) || 220, bin: 1
   });
   await refreshCameras();
 }
@@ -337,9 +393,7 @@ function drawStarsOverlay(stars, fw, fh) {
   if (!stars || !stars.length || !fw || !fh) return;
   const sx = cv.width / fw, sy = cv.height / fh;
   ctx.strokeStyle = nightRed ? '#ff8c42' : '#22c55e';
-  ctx.lineWidth = 2;
-  ctx.font = '11px monospace';
-  ctx.fillStyle = ctx.strokeStyle;
+  ctx.lineWidth = 2; ctx.font = '11px monospace'; ctx.fillStyle = ctx.strokeStyle;
   stars.forEach((s, idx) => {
     const x = s.x * sx, y = s.y * sy;
     ctx.beginPath(); ctx.arc(x, y, 10, 0, Math.PI * 2); ctx.stroke();
@@ -347,22 +401,65 @@ function drawStarsOverlay(stars, fw, fh) {
   });
 }
 
+function drawStarMap(view) {
+  const cv = document.getElementById('starOverlay');
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height, cx = W / 2, cy = H / 2, halfMinor = Math.min(W, H) * 0.48;
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  if (!view) {
+    ctx.fillStyle = '#888'; ctx.font = '14px monospace';
+    ctx.fillText('Star Map requires --stdb database', 24, cy);
+    return;
+  }
+  // Stars
+  for (const s of (view.stars || [])) {
+    const x = cx + s.nx * halfMinor, y = cy + s.ny * halfMinor;
+    if (x < 0 || x > W || y < 0 || y > H) continue;
+    const r = Math.max(1.0, 4.4 - s.mag * 0.42);
+    ctx.fillStyle = nightRed ? 'rgba(255,90,70,0.92)' : 'rgba(225,240,255,0.95)';
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    if (s.name && s.mag < 3.5) {
+      ctx.font = '10px monospace'; ctx.fillText(s.name, x + r + 3, y + 3);
+    }
+  }
+  // DSO / Planet symbols (cloud = nebula, oval = galaxy, dotted circle = globular)
+  for (const o of (view.objects || [])) {
+    const x = cx + o.nx * halfMinor, y = cy + o.ny * halfMinor;
+    if (x < 0 || x > W || y < 0 || y > H) continue;
+    ctx.strokeStyle = o.is_active_target ? '#ff8c42' : (nightRed ? '#ff453a' : '#38bdf8');
+    ctx.fillStyle = ctx.strokeStyle; ctx.lineWidth = 1.6;
+    const k = (o.kind || '').toLowerCase();
+    if (k.includes('galaxy')) {
+      ctx.save(); ctx.translate(x, y); ctx.rotate(-0.45);
+      ctx.beginPath(); ctx.ellipse(0, 0, 10, 4, 0, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+    } else if (k.includes('nebula')) {
+      ctx.beginPath(); ctx.arc(x - 4, y + 1, 5, 0, Math.PI * 2);
+      ctx.arc(x + 2, y - 2, 6, 0, Math.PI * 2); ctx.arc(x + 6, y + 2, 4, 0, Math.PI * 2); ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.font = '11px monospace';
+    ctx.fillText(o.id, x + 11, y + 4);
+  }
+  // Red Eyepiece Circle at center
+  const epR = (view.eyepiece_radius_frac || 0.33) * halfMinor;
+  ctx.strokeStyle = '#ff2e24'; ctx.lineWidth = 2.2;
+  ctx.beginPath(); ctx.arc(cx, cy, epR, 0, Math.PI * 2); ctx.stroke();
+  ctx.font = '11px monospace'; ctx.fillStyle = '#ff584e';
+  ctx.fillText(`Eyepiece TFOV ${(view.tfov_deg || 0).toFixed(2)}° · Map ${(view.map_fov_deg || 0).toFixed(1)}°`, 10, 18);
+}
+
 function drawGuideGraph(hist) {
   const cv = document.getElementById('guideGraph');
   const ctx = cv.getContext('2d');
   const W = cv.width, H = cv.height, mid = H / 2;
   ctx.clearRect(0, 0, W, H);
-  // Gridlines at +/- 2" and 0"
-  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-  ctx.lineWidth = 1;
-  [0.2, 0.5, 0.8].forEach(f => {
-    ctx.beginPath(); ctx.moveTo(0, H * f); ctx.lineTo(W, H * f); ctx.stroke();
-  });
-  ctx.fillStyle = 'rgba(255,255,255,0.45)';
-  ctx.font = '10px monospace';
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1;
+  [0.2, 0.5, 0.8].forEach(f => { ctx.beginPath(); ctx.moveTo(0, H * f); ctx.lineTo(W, H * f); ctx.stroke(); });
+  ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.font = '10px monospace';
   ctx.fillText('+3"', 4, 12); ctx.fillText(' 0"', 4, mid - 3); ctx.fillText('-3"', 4, H - 4);
   if (!hist || hist.length < 2) return;
-  const scale = (H * 0.42) / 3.0; // +/- 3 arcsec full scale
+  const scale = (H * 0.42) / 3.0;
   const plot = (key, color) => {
     ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
     hist.forEach((pt, i) => {
@@ -381,11 +478,10 @@ async function pollLoop() {
     const [stR, histR] = await Promise.all([fetch('/api/status'), fetch('/api/guider/history')]);
     if (stR.ok) {
       const st = await stR.json();
-      lastStatus = st;
-      document.getElementById('mcuBadge').textContent =
-        st.mcu_info ? `MCU: ${st.mcu_info.board_id === 99 ? 'MockMCU' : 'Board #' + st.mcu_info.board_id}` : 'MCU: Offline';
+      document.getElementById('solverBadge').textContent = st.mode5_solver_ready ? 'SOLVER: READY' : 'SOLVER: MODE 4';
       document.getElementById('phaseBadge').textContent = st.mount.phase.toUpperCase();
-      document.getElementById('refineTag').textContent = `Refinements: ${st.mount.calibration_refinements}`;
+      document.getElementById('refineTag').textContent = `Refined: ${st.mount.calibration_refinements}`;
+      if (st.guider_cal_status) document.getElementById('camStatus').textContent = st.guider_cal_status;
       if (st.mcu_telemetry) {
         motorsEnabled = (st.mcu_telemetry.enable_mask & 3) !== 0;
         document.getElementById('btnEnable').textContent = motorsEnabled ? 'Motors ON' : 'Enable Motors';
@@ -404,18 +500,27 @@ async function pollLoop() {
     if (histR.ok) {
       const h = await histR.json();
       drawGuideGraph(h.points);
-      const stars = activePreview === 'guide' ? h.guide_stars : h.wide_stars;
-      const fw = activePreview === 'guide' ? h.guide_width : h.wide_width;
-      const fh = activePreview === 'guide' ? h.guide_height : h.wide_height;
-      drawStarsOverlay(stars, fw, fh);
+      if (activePreview !== 'map') {
+        const stars = activePreview === 'guide' ? h.guide_stars : h.wide_stars;
+        const fw = activePreview === 'guide' ? h.guide_width : h.wide_width;
+        const fh = activePreview === 'guide' ? h.guide_height : h.wide_height;
+        drawStarsOverlay(stars, fw, fh);
+      }
     }
-    document.getElementById('camImg').src =
-      `/api/cameras/${activePreview}/preview?red=${nightRed ? 1 : 0}&t=${Date.now()}`;
+    if (activePreview === 'map') {
+      const [epMm, epAfov] = document.getElementById('epSel').value.split(',');
+      const mr = await fetch(`/api/starmap?map_fov_deg=${mapFovSlider.value}&ep_mm=${epMm}&ep_afov=${epAfov}`);
+      if (mr.ok) drawStarMap(await mr.json());
+    } else {
+      document.getElementById('camImg').src =
+        `/api/cameras/${activePreview}/preview?red=${nightRed ? 1 : 0}&t=${Date.now()}`;
+    }
   } catch (e) {}
 }
 
 refreshCameras();
-setInterval(pollLoop, 600);
+searchCatalog();
+setInterval(pollLoop, 650);
 </script>
 </body>
 </html>

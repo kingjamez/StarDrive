@@ -2,17 +2,37 @@
 //! (Sony IMX296LLR Monochrome Global Shutter, 1456×1088, 3.45 µm) and all `rpicam`/`libcamera` sensors.
 //!
 //! Supports BOTH MIPI-CSI camera slots simultaneously on Raspberry Pi 5 (`csi:0` Wide Plate-Solver
-//! + `csi:1` Narrow Autoguider!), extracting uncompressed Y-plane luminance (`--encoding yuv420`,
-//! `--denoise off`) for distortion-free sub-pixel star centroiding!
+//! + `csi:1` Narrow Autoguider!), using a persistent zero-gap `rpicam-vid --codec yuv420 -o -`
+//! stream (no ~300 ms process-startup lag between exposures!) with automatic fallback to `rpicam-still`.
 
 use crate::{AstroCamera, CameraDescriptor, CameraKind, ExposureSettings, GrayFrame};
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Child, ChildStdout, Command, Stdio};
 
-fn rpicam_binary() -> Option<&'static str> {
+fn rpicam_still_binary() -> Option<&'static str> {
     for bin in ["rpicam-still", "libcamera-still"] {
-        if Command::new(bin).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        if Command::new(bin)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+fn rpicam_vid_binary() -> Option<&'static str> {
+    for bin in ["rpicam-vid", "libcamera-vid"] {
+        if Command::new(bin)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
             return Some(bin);
         }
     }
@@ -21,7 +41,7 @@ fn rpicam_binary() -> Option<&'static str> {
 
 /// Discover all MIPI-CSI cameras attached to Raspberry Pi (including dual CSI slots on Pi 5!).
 pub fn discover_rpi_csi_cameras() -> Vec<CameraDescriptor> {
-    let Some(bin) = rpicam_binary() else {
+    let Some(bin) = rpicam_still_binary().or_else(rpicam_vid_binary) else {
         return Vec::new();
     };
     let Ok(out) = Command::new(bin).arg("--list-cameras").output() else {
@@ -72,20 +92,39 @@ pub fn discover_rpi_csi_cameras() -> Vec<CameraDescriptor> {
     cams
 }
 
+struct VidStream {
+    child: Child,
+    stdout: ChildStdout,
+    yuv_buf: Vec<u8>,
+}
+
+impl Drop for VidStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 pub struct RpiCsiCamera {
-    bin: &'static str,
+    still_bin: Option<&'static str>,
+    vid_bin: Option<&'static str>,
     cam_index: u32,
     desc: CameraDescriptor,
     settings: ExposureSettings,
     width: u32,
     height: u32,
+    stream: Option<VidStream>,
 }
 
 impl RpiCsiCamera {
     pub fn open(cam_index: u32, settings: ExposureSettings) -> Result<Self> {
-        let bin = rpicam_binary().ok_or_else(|| {
-            anyhow!("rpicam-still / libcamera-still not found (install rpicam-apps on Raspberry Pi OS)")
-        })?;
+        let still_bin = rpicam_still_binary();
+        let vid_bin = rpicam_vid_binary();
+        if still_bin.is_none() && vid_bin.is_none() {
+            return Err(anyhow!(
+                "rpicam-vid / rpicam-still not found (install rpicam-apps on Raspberry Pi OS)"
+            ));
+        }
         let discovered = discover_rpi_csi_cameras();
         let desc = discovered
             .into_iter()
@@ -102,39 +141,80 @@ impl RpiCsiCamera {
                 available: true,
             });
         let mut cam = Self {
-            bin,
+            still_bin,
+            vid_bin,
             cam_index,
             desc,
             settings: settings.clone(),
             width: 728,
             height: 544,
+            stream: None,
         };
         cam.configure(settings)?;
         Ok(cam)
     }
-}
 
-impl AstroCamera for RpiCsiCamera {
-    fn descriptor(&self) -> &CameraDescriptor {
-        &self.desc
+    fn ensure_vid_stream(&mut self) -> Result<&mut VidStream> {
+        if self.stream.is_none() {
+            let bin = self
+                .vid_bin
+                .ok_or_else(|| anyhow!("rpicam-vid unavailable"))?;
+            let shutter_us = (self.settings.exposure_ms.clamp(0.1, 5000.0) * 1000.0).round() as u64;
+            let analog_gain = (1.0 + (self.settings.gain.max(0) as f64 / 40.0)).clamp(1.0, 16.0);
+            let fps = (1000.0 / self.settings.exposure_ms.clamp(50.0, 5000.0)).clamp(0.2, 20.0);
+
+            let mut child = Command::new(bin)
+                .args([
+                    "--camera",
+                    &self.cam_index.to_string(),
+                    "--nopreview",
+                    "-t",
+                    "0",
+                    "--codec",
+                    "yuv420",
+                    "--width",
+                    &self.width.to_string(),
+                    "--height",
+                    &self.height.to_string(),
+                    "--framerate",
+                    &format!("{fps:.2}"),
+                    "--shutter",
+                    &shutter_us.to_string(),
+                    "--gain",
+                    &format!("{analog_gain:.2}"),
+                    "--awbgains",
+                    "1,1",
+                    "--denoise",
+                    "off",
+                    "-o",
+                    "-",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("failed to attach rpicam-vid stdout"))?;
+            let yuv_len = (self.width as usize) * (self.height as usize) * 3 / 2;
+            self.stream = Some(VidStream {
+                child,
+                stdout,
+                yuv_buf: vec![0u8; yuv_len],
+            });
+        }
+        Ok(self.stream.as_mut().unwrap())
     }
 
-    fn configure(&mut self, settings: ExposureSettings) -> Result<()> {
-        let bin = settings.bin.clamp(1, 2) as u32;
-        let def_w = (self.desc.max_width / bin) & !1;
-        let def_h = (self.desc.max_height / bin) & !1;
-        self.width = if settings.width > 0 { settings.width & !1 } else { def_w }.max(128);
-        self.height = if settings.height > 0 { settings.height & !1 } else { def_h }.max(128);
-        self.settings = settings;
-        Ok(())
-    }
-
-    fn capture_gray8(&mut self) -> Result<GrayFrame> {
+    fn capture_via_still(&self) -> Result<GrayFrame> {
+        let bin = self
+            .still_bin
+            .ok_or_else(|| anyhow!("rpicam-still unavailable"))?;
         let shutter_us = (self.settings.exposure_ms.clamp(0.1, 10_000.0) * 1000.0).round() as u64;
-        // Map Astro gain (0..600) cleanly into libcamera analog gain (1.0..16.0 for IMX296)
         let analog_gain = (1.0 + (self.settings.gain.max(0) as f64 / 40.0)).clamp(1.0, 16.0);
 
-        let out = Command::new(self.bin)
+        let out = Command::new(bin)
             .args([
                 "--camera",
                 &self.cam_index.to_string(),
@@ -162,13 +242,12 @@ impl AstroCamera for RpiCsiCamera {
         if !out.status.success() {
             bail!(
                 "{} failed on csi:{}: {}",
-                self.bin,
+                bin,
                 self.cam_index,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
 
-        // In YUV420 planar format, the first `width * height` bytes are the exact uncompressed 8-bit Y luminance plane!
         let y_len = (self.width as usize) * (self.height as usize);
         if out.stdout.len() < y_len {
             bail!(
@@ -185,5 +264,54 @@ impl AstroCamera for RpiCsiCamera {
             timestamp_utc: Utc::now(),
             data: out.stdout[..y_len].to_vec(),
         })
+    }
+}
+
+impl AstroCamera for RpiCsiCamera {
+    fn descriptor(&self) -> &CameraDescriptor {
+        &self.desc
+    }
+
+    fn configure(&mut self, settings: ExposureSettings) -> Result<()> {
+        // Close existing persistent video stream so new ROI / shutter / gain take effect immediately
+        self.stream = None;
+        let bin = settings.bin.clamp(1, 2) as u32;
+        let def_w = (self.desc.max_width / bin) & !1;
+        let def_h = (self.desc.max_height / bin) & !1;
+        self.width = if settings.width > 0 { settings.width & !1 } else { def_w }.max(128);
+        self.height = if settings.height > 0 { settings.height & !1 } else { def_h }.max(128);
+        self.settings = settings;
+        Ok(())
+    }
+
+    fn capture_gray8(&mut self) -> Result<GrayFrame> {
+        // Prefer zero-gap persistent `rpicam-vid` YUV420 stream for fast guiding & live preview
+        if self.vid_bin.is_some() {
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let exp_s = self.settings.exposure_ms * 0.001;
+            let gain = self.settings.gain;
+            let y_len = w * h;
+            match self.ensure_vid_stream() {
+                Ok(st) => {
+                    if st.stdout.read_exact(&mut st.yuv_buf).is_ok() {
+                        return Ok(GrayFrame {
+                            width: w,
+                            height: h,
+                            exposure_s: exp_s,
+                            gain,
+                            timestamp_utc: Utc::now(),
+                            data: st.yuv_buf[..y_len].to_vec(),
+                        });
+                    }
+                    // Stream EOF/broken -> reset and fall back to still capture
+                    self.stream = None;
+                }
+                Err(_) => {
+                    self.stream = None;
+                }
+            }
+        }
+        self.capture_via_still()
     }
 }
