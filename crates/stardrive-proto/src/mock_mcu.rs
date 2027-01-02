@@ -49,6 +49,11 @@ struct AxisSim {
     invert_dir: bool,
     soft_min: Option<f64>,
     soft_max: Option<f64>,
+    use_hard_limits: bool,
+    endstop_active_high: bool,
+    limit_block_pos_dir: bool,
+    limit_block_both_dirs: bool,
+    endstop_triggered: bool,
     driver: DriverConfig,
 }
 
@@ -70,6 +75,11 @@ impl AxisSim {
             invert_dir: false,
             soft_min: None,
             soft_max: None,
+            use_hard_limits: false,
+            endstop_active_high: false,
+            limit_block_pos_dir: false,
+            limit_block_both_dirs: false,
+            endstop_triggered: false,
             driver: DriverConfig {
                 axis,
                 run_ma: 800,
@@ -105,6 +115,21 @@ impl AxisSim {
         } else {
             self.target_vel_sps.clamp(-self.max_vel, self.max_vel)
         };
+
+        // Optional hardware limit switch enforcement (with directional backoff!)
+        if self.use_hard_limits && self.endstop_triggered {
+            let block_pos = self.limit_block_both_dirs || self.limit_block_pos_dir;
+            let block_neg = self.limit_block_both_dirs || !self.limit_block_pos_dir;
+            if (block_pos && (desired_v > 0.0 || self.vel_sps > 0.0))
+                || (block_neg && (desired_v < 0.0 || self.vel_sps < 0.0))
+            {
+                self.vel_sps = 0.0;
+                self.cur_accel_sps2 = 0.0;
+                self.target_vel_sps = 0.0;
+                self.target_steps = None;
+                return;
+            }
+        }
 
         // Jerk-limited S-curve acceleration ramp:
         // - Relative moves (GoTo slews): gentle ~65 ms S-curve rise for heavy telescope gears
@@ -226,6 +251,13 @@ impl MockMcu {
         self.axes[axis].driver
     }
 
+    /// Inject a simulated hardware limit switch state for bench/unit testing.
+    pub fn set_endstop_triggered(&mut self, axis: usize, triggered: bool) {
+        if axis < MAX_AXES {
+            self.axes[axis].endstop_triggered = triggered;
+        }
+    }
+
     /// Advance simulated hardware time by `dt_s` in small sub-steps (e.g. 1 ms resolution).
     pub fn step_time(&mut self, dt_s: f64) {
         let steps = ((dt_s / 0.001).ceil() as usize).max(1);
@@ -248,8 +280,12 @@ impl MockMcu {
 
             let mut any_moving = false;
             let mut any_rel = false;
+            let mut any_limit_hit = false;
             for (i, ax) in self.axes.iter_mut().enumerate() {
                 let en = (self.enable_mask & (1 << i)) != 0;
+                if en && ax.use_hard_limits && ax.endstop_triggered {
+                    any_limit_hit = true;
+                }
                 ax.advance(sub_dt, en);
                 if ax.vel_sps.abs() > 1e-3 || ax.target_steps.is_some() {
                     any_moving = true;
@@ -257,6 +293,11 @@ impl MockMcu {
                 if ax.target_steps.is_some() {
                     any_rel = true;
                 }
+            }
+            if any_limit_hit {
+                self.fault_flags |= crate::packet::FAULT_LIMIT;
+            } else {
+                self.fault_flags &= !crate::packet::FAULT_LIMIT;
             }
 
             if self.state == MotionState::RelativeMove && !any_rel && !any_moving {
@@ -347,6 +388,10 @@ impl MockMcu {
                     ax.max_vel = lim.max_vel_sps as f64;
                     ax.max_accel = lim.max_accel_sps2 as f64;
                     ax.invert_dir = lim.invert_dir;
+                    ax.use_hard_limits = lim.use_hard_limits;
+                    ax.endstop_active_high = lim.endstop_active_high;
+                    ax.limit_block_pos_dir = lim.limit_block_pos_dir;
+                    ax.limit_block_both_dirs = lim.limit_block_both_dirs;
                     if lim.use_soft_limits {
                         ax.soft_min = Some(lim.soft_min_steps as f64);
                         ax.soft_max = Some(lim.soft_max_steps as f64);
@@ -367,16 +412,20 @@ impl MockMcu {
             Command::GetTelemetry => {
                 let mut pos_steps = [0i32; MAX_AXES];
                 let mut vel_sps = [0.0; MAX_AXES];
+                let mut endstop_mask = 0u8;
                 for i in 0..MAX_AXES {
                     pos_steps[i] = self.axes[i].motor_steps.round() as i32;
                     vel_sps[i] = self.axes[i].vel_sps;
+                    if self.axes[i].endstop_triggered {
+                        endstop_mask |= 1 << i;
+                    }
                 }
                 Response::Telemetry {
                     seq,
                     telemetry: Telemetry {
                         state: self.state,
                         fault_flags: self.fault_flags,
-                        endstop_mask: 0,
+                        endstop_mask,
                         enable_mask: self.enable_mask,
                         uptime_ms: (self.time_s * 1000.0) as u32,
                         pos_steps,
@@ -434,5 +483,60 @@ mod tests {
         assert!((mcu.axes[0].vel_sps - 15.0).abs() < 0.01);
         mcu.step_time(30.0); // exceeds 45s -> ramps down cleanly
         assert!(mcu.axes[0].vel_sps.abs() < 0.1);
+    }
+
+    #[test]
+    fn mock_mcu_enforces_optional_hard_limit_switches_and_directional_backoff() {
+        let mut mcu = MockMcu::default();
+        mcu.handle_command(1, Command::EnableAxes { enable_mask: 0b0011 });
+
+        // Default: use_hard_limits = false -> switch state does NOT block motion (Dobsonian safe!)
+        mcu.set_endstop_triggered(0, true);
+        mcu.handle_command(
+            2,
+            Command::SetVelocity {
+                watchdog: WatchdogMode::StrictFast,
+                vel_sps: [-2000.0, 0.0, 0.0, 0.0],
+            },
+        );
+        mcu.step_time(0.10);
+        assert!(mcu.axes[0].vel_sps < -1500.0);
+
+        // Enable optional hardware limit on Axis 0 blocking NEGATIVE travel (drone gimbal min stop)
+        mcu.handle_command(
+            3,
+            Command::SetLimits(crate::packet::AxisLimits {
+                axis: 0,
+                max_vel_sps: 40_000,
+                max_accel_sps2: 80_000,
+                soft_min_steps: -1_000_000,
+                soft_max_steps: 1_000_000,
+                invert_dir: false,
+                use_soft_limits: false,
+                use_hard_limits: true,
+                endstop_active_high: false,
+                limit_block_pos_dir: false,
+                limit_block_both_dirs: false,
+            }),
+        );
+        mcu.step_time(0.02);
+        assert_eq!(mcu.axes[0].vel_sps, 0.0, "negative motion into triggered limit must halt immediately");
+        assert_ne!(mcu.fault_flags & crate::packet::FAULT_LIMIT, 0);
+
+        // Backoff in POSITIVE direction must STILL work cleanly!
+        mcu.handle_command(
+            4,
+            Command::SetVelocity {
+                watchdog: WatchdogMode::StrictFast,
+                vel_sps: [1500.0, 0.0, 0.0, 0.0],
+            },
+        );
+        mcu.step_time(0.10);
+        assert!(mcu.axes[0].vel_sps > 1000.0, "positive backoff away from min limit must succeed");
+
+        // Clearing switch clears FAULT_LIMIT
+        mcu.set_endstop_triggered(0, false);
+        mcu.step_time(0.01);
+        assert_eq!(mcu.fault_flags & crate::packet::FAULT_LIMIT, 0);
     }
 }

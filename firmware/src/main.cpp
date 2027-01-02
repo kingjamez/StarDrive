@@ -343,8 +343,12 @@ static size_t handle_decoded_command(const uint8_t* payload, size_t len, uint8_t
                 g_engine.axes[ax].soft_min_steps = sd_read_i32(body + 9);
                 g_engine.axes[ax].soft_max_steps = sd_read_i32(body + 13);
                 uint8_t flags = body[17];
-                g_engine.axes[ax].invert_dir = (flags & 1) != 0;
-                g_engine.axes[ax].use_soft_limits = (flags & 2) != 0;
+                g_engine.axes[ax].invert_dir            = (flags & SD_LIM_INVERT_DIR) != 0;
+                g_engine.axes[ax].use_soft_limits       = (flags & SD_LIM_USE_SOFT) != 0;
+                g_engine.axes[ax].use_hard_limits       = (flags & SD_LIM_USE_HARD) != 0;
+                g_engine.axes[ax].endstop_active_high   = (flags & SD_LIM_ENDSTOP_ACT_HI) != 0;
+                g_engine.axes[ax].limit_block_pos_dir   = (flags & SD_LIM_BLOCK_POS_DIR) != 0;
+                g_engine.axes[ax].limit_block_both_dirs = (flags & SD_LIM_BLOCK_BOTH_DIRS) != 0;
             }
             rsp_payload[2] = RSP_ACK;
             rsp_payload[3] = cmd;
@@ -366,7 +370,7 @@ static size_t handle_decoded_command(const uint8_t* payload, size_t len, uint8_t
         case CMD_GET_TELEMETRY: {
             rsp_payload[2] = RSP_TELEMETRY;
             rsp_payload[3] = g_engine.motion_state;
-            rsp_payload[4] = g_engine.fault_flags;
+            rsp_payload[4] = g_engine.fault_flags | g_engine.limit_fault_flag;
             rsp_payload[5] = g_engine.read_endstop_mask();
             rsp_payload[6] = g_engine.enable_mask;
             sd_write_u32(rsp_payload + 7, millis());

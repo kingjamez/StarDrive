@@ -27,6 +27,10 @@ struct AxisRuntime {
     int32_t soft_max_steps;
     bool    invert_dir;
     bool    use_soft_limits;
+    bool    use_hard_limits;
+    bool    endstop_active_high;
+    bool    limit_block_pos_dir;
+    bool    limit_block_both_dirs;
     bool    enabled;
     bool    step_pulse_active;
 };
@@ -36,6 +40,7 @@ struct StepperEngine {
     volatile uint8_t enable_mask;
     volatile uint8_t motion_state;
     volatile uint8_t fault_flags;
+    volatile uint8_t limit_fault_flag;
     volatile uint8_t watchdog_mode;
     volatile uint32_t last_host_ms;
     volatile uint16_t isr_subtick;
@@ -44,6 +49,7 @@ struct StepperEngine {
         enable_mask = 0;
         motion_state = STATE_IDLE;
         fault_flags = 0;
+        limit_fault_flag = 0;
         watchdog_mode = WD_STRICT_FAST;
         last_host_ms = millis();
         isr_subtick = 0;
@@ -56,7 +62,12 @@ struct StepperEngine {
             digitalWrite(AXIS_DIR_PIN[i], LOW);
             digitalWrite(AXIS_EN_PIN[i], HIGH); // Active LOW -> disabled at boot!
             if (AXIS_ENDSTOP_PIN[i] >= 0) {
+#if defined(ESP32)
+                // ESP32 GPIO 34..39 are input-only with no internal pull-up
+                pinMode(AXIS_ENDSTOP_PIN[i], (AXIS_ENDSTOP_PIN[i] >= 34) ? INPUT : INPUT_PULLUP);
+#else
                 pinMode(AXIS_ENDSTOP_PIN[i], INPUT_PULLUP);
+#endif
             }
 
             AxisRuntime& a = axes[i];
@@ -75,6 +86,10 @@ struct StepperEngine {
             a.soft_max_steps = 2000000000;
             a.invert_dir = false;
             a.use_soft_limits = false;
+            a.use_hard_limits = false; // Default OFF for encoder-free/switchless Dobsonians!
+            a.endstop_active_high = false;
+            a.limit_block_pos_dir = false;
+            a.limit_block_both_dirs = false;
             a.enabled = false;
             a.step_pulse_active = false;
         }
@@ -151,17 +166,25 @@ struct StepperEngine {
         motion_state = hard ? STATE_IDLE : STATE_DECELERATING;
     }
 
+    bool is_endstop_triggered(uint8_t axis) const {
+        if (axis >= STARDRIVE_AXIS_COUNT) return false;
+        int8_t pin = AXIS_ENDSTOP_PIN[axis];
+        if (pin < 0) return false;
+        int level = digitalRead(pin);
+        return axes[axis].endstop_active_high ? (level == HIGH) : (level == LOW);
+    }
+
     uint8_t read_endstop_mask() const {
         uint8_t mask = 0;
         for (uint8_t i = 0; i < STARDRIVE_AXIS_COUNT; ++i) {
-            if (AXIS_ENDSTOP_PIN[i] >= 0 && digitalRead(AXIS_ENDSTOP_PIN[i]) == LOW) {
-                mask |= (1 << i);
+            if (is_endstop_triggered(i)) {
+                mask |= (1U << i);
             }
         }
         return mask;
     }
 
-    // 1 kHz motion ramp & watchdog loop (called from main loop every 1 ms — keeps 50 kHz ISR tiny!)
+    // 1 kHz motion ramp, optional hardware limit check, & watchdog loop
     void tick_1khz() {
         uint32_t now = millis();
         uint32_t timeout_ms = (watchdog_mode == WD_SIDEREAL_COAST) ? 45000UL : 350UL;
@@ -171,6 +194,7 @@ struct StepperEngine {
 
         bool any_moving = false;
         bool any_rel = false;
+        bool any_limit_hit = false;
         for (uint8_t i = 0; i < STARDRIVE_AXIS_COUNT; ++i) {
             AxisRuntime& a = axes[i];
             if (!a.enabled) continue;
@@ -195,6 +219,21 @@ struct StepperEngine {
                 if (v_brake_q16 > a.move_max_vel_q16) v_brake_q16 = a.move_max_vel_q16;
                 if (v_brake_q16 < 65536LL && err != 0) v_brake_q16 = 65536LL;
                 desired_v = (err >= 0) ? v_brake_q16 : -v_brake_q16;
+            }
+
+            // Optional hardware limit switch enforcement (great for high-speed drone gimbals!)
+            if (a.use_hard_limits && is_endstop_triggered(i)) {
+                any_limit_hit = true;
+                bool block_pos = a.limit_block_both_dirs || a.limit_block_pos_dir;
+                bool block_neg = a.limit_block_both_dirs || !a.limit_block_pos_dir;
+                if ((block_pos && (desired_v > 0 || a.vel_q16 > 0))
+                    || (block_neg && (desired_v < 0 || a.vel_q16 < 0))) {
+                    a.vel_q16 = 0;
+                    a.cur_accel_q16_per_ms = 0;
+                    a.target_vel_q16 = 0;
+                    a.has_rel_target = false;
+                    continue;
+                }
             }
 
             // Jerk-limited S-curve ramp:
@@ -225,6 +264,8 @@ struct StepperEngine {
 
             if (a.vel_q16 != 0) any_moving = true;
         }
+
+        limit_fault_flag = any_limit_hit ? SD_FAULT_LIMIT : 0;
 
         if (motion_state == STATE_RELATIVE_MOVE && !any_rel && !any_moving) {
             motion_state = STATE_IDLE;

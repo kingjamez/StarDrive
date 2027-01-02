@@ -100,6 +100,23 @@ enum SubCmd {
         #[arg(long, default_value = "")]
         pass: String,
     },
+    /// Configure optional per-axis soft & hardware limit switches (e.g. for drone tracking gimbal).
+    SetLimits {
+        #[arg(long, default_value_t = 0)]
+        axis: u8,
+        #[arg(long, default_value_t = 40000)]
+        max_vel: u32,
+        #[arg(long, default_value_t = 80000)]
+        max_accel: u32,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        hard_limits: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        active_high: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        block_pos: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        block_both: bool,
+    },
     /// Probe TMC2209 UART registers (IOIN, GSTAT, IFCNT, CHOPCONF, DRV_STATUS) on axes 0..3.
     ProbeTmc,
     /// Guided 6-stage hardware motor bench test (safe with telescope tube removed).
@@ -719,6 +736,30 @@ fn main() -> Result<()> {
         SubCmd::SetWifi { ssid, pass } => {
             let rsp = mcu.send_command(Command::SetWifi { ssid: ssid.clone(), password: pass })?;
             println!("Wi-Fi config updated (ssid='{}'): {rsp:?}", ssid);
+        }
+        SubCmd::SetLimits {
+            axis,
+            max_vel,
+            max_accel,
+            hard_limits,
+            active_high,
+            block_pos,
+            block_both,
+        } => {
+            let rsp = mcu.send_command(Command::SetLimits(stardrive_proto::AxisLimits {
+                axis,
+                max_vel_sps: max_vel,
+                max_accel_sps2: max_accel,
+                soft_min_steps: -2_000_000_000,
+                soft_max_steps: 2_000_000_000,
+                invert_dir: false,
+                use_soft_limits: false,
+                use_hard_limits: hard_limits,
+                endstop_active_high: active_high,
+                limit_block_pos_dir: block_pos,
+                limit_block_both_dirs: block_both,
+            }))?;
+            println!("Limits updated on axis {axis} (hard_limits={hard_limits}): {rsp:?}");
         }
         SubCmd::ProbeTmc => {
             let regs: &[(u8, &str)] = &[

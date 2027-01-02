@@ -31,6 +31,14 @@ pub const FAULT_SHORT: u8 = 1 << 2;
 pub const FAULT_OPEN_LOAD: u8 = 1 << 3;
 pub const FAULT_STALL: u8 = 1 << 4;
 pub const FAULT_UV_CP: u8 = 1 << 5;
+pub const FAULT_LIMIT: u8 = 1 << 6;
+
+pub const LIM_INVERT_DIR: u8 = 1 << 0;
+pub const LIM_USE_SOFT: u8 = 1 << 1;
+pub const LIM_USE_HARD: u8 = 1 << 2;
+pub const LIM_ENDSTOP_ACT_HI: u8 = 1 << 3;
+pub const LIM_BLOCK_POS_DIR: u8 = 1 << 4;
+pub const LIM_BLOCK_BOTH_DIRS: u8 = 1 << 5;
 
 /// Watchdog profile enforced by the MCU when the host stops sending packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +91,14 @@ pub struct AxisLimits {
     pub soft_max_steps: i32,
     pub invert_dir: bool,
     pub use_soft_limits: bool,
+    #[serde(default)]
+    pub use_hard_limits: bool,
+    #[serde(default)]
+    pub endstop_active_high: bool,
+    #[serde(default)]
+    pub limit_block_pos_dir: bool,
+    #[serde(default)]
+    pub limit_block_both_dirs: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -169,6 +185,7 @@ impl Telemetry {
         if self.fault_flags & FAULT_OPEN_LOAD != 0 { out.push("OPEN LOAD"); }
         if self.fault_flags & FAULT_STALL != 0 { out.push("STALLGUARD"); }
         if self.fault_flags & FAULT_UV_CP != 0 { out.push("NO VMOT (UV_CP)"); }
+        if self.fault_flags & FAULT_LIMIT != 0 { out.push("LIMIT SWITCH"); }
         out
     }
 }
@@ -241,8 +258,12 @@ impl Command {
                 buf.extend_from_slice(&lim.max_accel_sps2.to_le_bytes());
                 buf.extend_from_slice(&lim.soft_min_steps.to_le_bytes());
                 buf.extend_from_slice(&lim.soft_max_steps.to_le_bytes());
-                let flags = (if lim.invert_dir { 1 } else { 0 })
-                    | (if lim.use_soft_limits { 2 } else { 0 });
+                let flags = (if lim.invert_dir { LIM_INVERT_DIR } else { 0 })
+                    | (if lim.use_soft_limits { LIM_USE_SOFT } else { 0 })
+                    | (if lim.use_hard_limits { LIM_USE_HARD } else { 0 })
+                    | (if lim.endstop_active_high { LIM_ENDSTOP_ACT_HI } else { 0 })
+                    | (if lim.limit_block_pos_dir { LIM_BLOCK_POS_DIR } else { 0 })
+                    | (if lim.limit_block_both_dirs { LIM_BLOCK_BOTH_DIRS } else { 0 });
                 buf.push(flags);
             }
             Command::ConfigDriver(cfg) => {
@@ -343,8 +364,12 @@ impl Command {
                     max_accel_sps2: u32::from_le_bytes(body[5..9].try_into().unwrap()),
                     soft_min_steps: i32::from_le_bytes(body[9..13].try_into().unwrap()),
                     soft_max_steps: i32::from_le_bytes(body[13..17].try_into().unwrap()),
-                    invert_dir: (flags & 1) != 0,
-                    use_soft_limits: (flags & 2) != 0,
+                    invert_dir: (flags & LIM_INVERT_DIR) != 0,
+                    use_soft_limits: (flags & LIM_USE_SOFT) != 0,
+                    use_hard_limits: (flags & LIM_USE_HARD) != 0,
+                    endstop_active_high: (flags & LIM_ENDSTOP_ACT_HI) != 0,
+                    limit_block_pos_dir: (flags & LIM_BLOCK_POS_DIR) != 0,
+                    limit_block_both_dirs: (flags & LIM_BLOCK_BOTH_DIRS) != 0,
                 })
             }
             CMD_CONFIG_TMC => {

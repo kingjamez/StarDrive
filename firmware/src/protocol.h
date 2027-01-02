@@ -38,6 +38,15 @@ static const uint8_t SD_FAULT_SHORT     = (1U << 2); // Coil short to GND or sup
 static const uint8_t SD_FAULT_OPEN_LOAD = (1U << 3); // Open motor coil while running
 static const uint8_t SD_FAULT_STALL     = (1U << 4); // TMC5160 StallGuard2 stall detected
 static const uint8_t SD_FAULT_UV_CP     = (1U << 5); // Charge-pump undervoltage (VMOT missing)
+static const uint8_t SD_FAULT_LIMIT     = (1U << 6); // Optional hardware limit switch triggered
+
+// AxisLimits `flags` bitmask (backwards-compatible with v1 wire protocol)
+static const uint8_t SD_LIM_INVERT_DIR      = (1U << 0);
+static const uint8_t SD_LIM_USE_SOFT        = (1U << 1);
+static const uint8_t SD_LIM_USE_HARD        = (1U << 2); // Optional hardware limit enforcement (default OFF)
+static const uint8_t SD_LIM_ENDSTOP_ACT_HI  = (1U << 3); // 0=active-LOW (NO), 1=active-HIGH (NC fail-safe)
+static const uint8_t SD_LIM_BLOCK_POS_DIR   = (1U << 4); // 0=block negative dir, 1=block positive dir
+static const uint8_t SD_LIM_BLOCK_BOTH_DIRS = (1U << 5); // 1=halt both directions (e.g. shared limit loop)
 
 enum SdWatchdogMode : uint8_t {
     WD_STRICT_FAST    = 0, // 350 ms deadman stop (GoTo slews & 60 Hz drone tracking)
