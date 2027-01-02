@@ -13,6 +13,7 @@ static const int64_t SD_PHASE_STEP = (int64_t)STARDRIVE_ISR_TICK_HZ * 65536LL; /
 struct AxisRuntime {
     volatile int32_t pos_steps;
     volatile int64_t vel_q16;         // Current velocity (steps/s * 65536)
+    volatile int64_t cur_accel_q16_per_ms; // Jerk-limited S-curve current acceleration
     volatile int64_t target_vel_q16;  // Desired velocity in Velocity Mode
     volatile int64_t phase_acc;       // DDS phase accumulator
     volatile bool    has_rel_target;
@@ -61,6 +62,7 @@ struct StepperEngine {
             AxisRuntime& a = axes[i];
             a.pos_steps = 0;
             a.vel_q16 = 0;
+            a.cur_accel_q16_per_ms = 0;
             a.target_vel_q16 = 0;
             a.phase_acc = 0;
             a.has_rel_target = false;
@@ -85,6 +87,7 @@ struct StepperEngine {
             axes[i].enabled = en;
             if (!en) {
                 axes[i].vel_q16 = 0;
+                axes[i].cur_accel_q16_per_ms = 0;
                 axes[i].target_vel_q16 = 0;
                 axes[i].has_rel_target = false;
             }
@@ -141,6 +144,7 @@ struct StepperEngine {
             axes[i].target_vel_q16 = 0;
             if (hard) {
                 axes[i].vel_q16 = 0;
+                axes[i].cur_accel_q16_per_ms = 0;
                 axes[i].phase_acc = 0;
             }
         }
@@ -179,11 +183,13 @@ struct StepperEngine {
                 int32_t err = a.rel_target_steps - a.pos_steps;
                 if (err == 0 && (a.vel_q16 > -max_dv && a.vel_q16 < max_dv)) {
                     a.vel_q16 = 0;
+                    a.cur_accel_q16_per_ms = 0;
                     a.has_rel_target = false;
                     continue;
                 }
                 any_rel = true;
-                float accel_sps2 = (float)a.move_accel_q16_per_ms * (1000.0f / 65536.0f);
+                // Slightly conservative braking envelope (0.82 * a) so S-curve jerk-down lands with zero overshoot
+                float accel_sps2 = (float)a.move_accel_q16_per_ms * (820.0f / 65536.0f);
                 float v_brake_sps = sqrtf(2.0f * accel_sps2 * (float)(err >= 0 ? err : -err));
                 int64_t v_brake_q16 = (int64_t)(v_brake_sps * 65536.0f);
                 if (v_brake_q16 > a.move_max_vel_q16) v_brake_q16 = a.move_max_vel_q16;
@@ -191,10 +197,31 @@ struct StepperEngine {
                 desired_v = (err >= 0) ? v_brake_q16 : -v_brake_q16;
             }
 
+            // Jerk-limited S-curve ramp:
+            // - Relative moves / GoTo / Stop: smooth ~65 ms S-curve rise (gentle on heavy Dobsonian gears)
+            // - Continuous Velocity mode: crisp ~12 ms S-curve (<1 frame lag for 60 Hz Avata 2 tracking!)
             int64_t dv = desired_v - a.vel_q16;
-            if (dv > max_dv) a.vel_q16 += max_dv;
-            else if (dv < -max_dv) a.vel_q16 -= max_dv;
-            else a.vel_q16 = desired_v;
+            int64_t target_acc = dv;
+            if (target_acc > max_dv) target_acc = max_dv;
+            else if (target_acc < -max_dv) target_acc = -max_dv;
+
+            int64_t rise_ms = (a.has_rel_target || motion_state == STATE_DECELERATING) ? 65LL : 12LL;
+            int64_t max_jerk = max_dv / rise_ms;
+            if (max_jerk < 4096LL) max_jerk = 4096LL;
+
+            int64_t da = target_acc - a.cur_accel_q16_per_ms;
+            if (da > max_jerk) a.cur_accel_q16_per_ms += max_jerk;
+            else if (da < -max_jerk) a.cur_accel_q16_per_ms -= max_jerk;
+            else a.cur_accel_q16_per_ms = target_acc;
+
+            int64_t step_dv = a.cur_accel_q16_per_ms;
+            // Snap cleanly when within one tick of desired_v to prevent micro-oscillation
+            if ((dv > 0 && step_dv >= dv) || (dv < 0 && step_dv <= dv) || (dv == 0 && (step_dv > -max_jerk && step_dv < max_jerk))) {
+                a.vel_q16 = desired_v;
+                a.cur_accel_q16_per_ms = 0;
+            } else {
+                a.vel_q16 += step_dv;
+            }
 
             if (a.vel_q16 != 0) any_moving = true;
         }

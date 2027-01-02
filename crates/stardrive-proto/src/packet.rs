@@ -17,12 +17,20 @@ pub const CMD_CONFIG_TMC: u8 = 0x07;
 pub const CMD_GET_TELEMETRY: u8 = 0x08;
 pub const CMD_HEARTBEAT: u8 = 0x09;
 pub const CMD_READ_TMC: u8 = 0x0A;
+pub const CMD_SET_WIFI: u8 = 0x0B;
 
 pub const RSP_ACK: u8 = 0x80;
 pub const RSP_PONG: u8 = 0x81;
 pub const RSP_TELEMETRY: u8 = 0x88;
 pub const RSP_TMC_REG: u8 = 0x8A;
 pub const RSP_ERROR: u8 = 0xFF;
+
+pub const FAULT_OTPW: u8 = 1 << 0;
+pub const FAULT_OT: u8 = 1 << 1;
+pub const FAULT_SHORT: u8 = 1 << 2;
+pub const FAULT_OPEN_LOAD: u8 = 1 << 3;
+pub const FAULT_STALL: u8 = 1 << 4;
+pub const FAULT_UV_CP: u8 = 1 << 5;
 
 /// Watchdog profile enforced by the MCU when the host stops sending packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +121,7 @@ pub enum Command {
     GetTelemetry,
     Heartbeat,
     ReadTmc { axis: u8, reg: u8 },
+    SetWifi { ssid: String, password: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +158,19 @@ pub struct Telemetry {
     pub uptime_ms: u32,
     pub pos_steps: [i32; MAX_AXES],
     pub vel_sps: [f64; MAX_AXES],
+}
+
+impl Telemetry {
+    pub fn fault_labels(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.fault_flags & FAULT_OTPW != 0 { out.push("OTPW (Temp Warn)"); }
+        if self.fault_flags & FAULT_OT != 0 { out.push("OVER-TEMP SHUTDOWN"); }
+        if self.fault_flags & FAULT_SHORT != 0 { out.push("COIL SHORT"); }
+        if self.fault_flags & FAULT_OPEN_LOAD != 0 { out.push("OPEN LOAD"); }
+        if self.fault_flags & FAULT_STALL != 0 { out.push("STALLGUARD"); }
+        if self.fault_flags & FAULT_UV_CP != 0 { out.push("NO VMOT (UV_CP)"); }
+        out
+    }
 }
 
 /// MCU -> Host responses.
@@ -237,6 +259,17 @@ impl Command {
                 buf.push(CMD_READ_TMC);
                 buf.push(axis);
                 buf.push(reg);
+            }
+            Command::SetWifi { ref ssid, ref password } => {
+                let sb = ssid.as_bytes();
+                let pb = password.as_bytes();
+                let sl = sb.len().min(32);
+                let pl = pb.len().min(64);
+                buf.push(CMD_SET_WIFI);
+                buf.push(sl as u8);
+                buf.push(pl as u8);
+                buf.extend_from_slice(&sb[..sl]);
+                buf.extend_from_slice(&pb[..pl]);
             }
         }
         buf
@@ -336,6 +369,19 @@ impl Command {
                     axis: body[0],
                     reg: body[1],
                 }
+            }
+            CMD_SET_WIFI => {
+                if body.len() < 2 {
+                    bail!("SET_WIFI payload too short");
+                }
+                let sl = body[0] as usize;
+                let pl = body[1] as usize;
+                if body.len() < 2 + sl + pl {
+                    bail!("SET_WIFI truncated");
+                }
+                let ssid = String::from_utf8_lossy(&body[2..2 + sl]).to_string();
+                let password = String::from_utf8_lossy(&body[2 + sl..2 + sl + pl]).to_string();
+                Command::SetWifi { ssid, password }
             }
             other => bail!("unknown command 0x{other:02X}"),
         };

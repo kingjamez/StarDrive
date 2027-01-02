@@ -39,6 +39,7 @@ struct AxisSim {
     backlash_slack: f64,
     backlash_total: f64,
     vel_sps: f64,
+    cur_accel_sps2: f64,
     target_vel_sps: f64,
     target_steps: Option<f64>,
     move_max_vel: f64,
@@ -59,6 +60,7 @@ impl AxisSim {
             backlash_slack: 0.0,
             backlash_total: backlash.max(0.0),
             vel_sps: 0.0,
+            cur_accel_sps2: 0.0,
             target_vel_sps: 0.0,
             target_steps: None,
             move_max_vel: max_vel,
@@ -81,6 +83,7 @@ impl AxisSim {
     fn advance(&mut self, dt_s: f64, enabled: bool) {
         if !enabled {
             self.vel_sps = 0.0;
+            self.cur_accel_sps2 = 0.0;
             self.target_steps = None;
             return;
         }
@@ -92,22 +95,39 @@ impl AxisSim {
             if err.abs() < 0.25 && self.vel_sps.abs() < max_a * dt_s * 1.5 {
                 self.motor_steps = tgt;
                 self.vel_sps = 0.0;
+                self.cur_accel_sps2 = 0.0;
                 self.target_steps = None;
                 return;
             }
-            // Trapezoidal braking velocity envelope: v_stop = sqrt(2 * a * |err|)
-            let v_brake = (2.0 * max_a * err.abs()).sqrt().min(max_v);
+            // Conservative S-curve braking envelope (0.82 * max_a) for zero overshoot
+            let v_brake = (2.0 * (0.82 * max_a) * err.abs()).sqrt().min(max_v);
             err.signum() * v_brake
         } else {
             self.target_vel_sps.clamp(-self.max_vel, self.max_vel)
         };
 
+        // Jerk-limited S-curve acceleration ramp:
+        // - Relative moves (GoTo slews): gentle ~65 ms S-curve rise for heavy telescope gears
+        // - Velocity mode (60 Hz drone tracking / manual slew): crisp ~12 ms S-curve (<1 video frame lag)
         let dv = desired_v - self.vel_sps;
-        let max_dv = max_a * dt_s;
-        if dv.abs() <= max_dv {
-            self.vel_sps = desired_v;
+        let target_acc = (dv / dt_s.max(1e-4)).clamp(-max_a, max_a);
+        let rise_s = if self.target_steps.is_some() { 0.065 } else { 0.012 };
+        let max_jerk = (max_a / rise_s).max(500.0);
+        let da = target_acc - self.cur_accel_sps2;
+        let max_da = max_jerk * dt_s;
+        if da.abs() <= max_da {
+            self.cur_accel_sps2 = target_acc;
         } else {
-            self.vel_sps += dv.signum() * max_dv;
+            self.cur_accel_sps2 += da.signum() * max_da;
+        }
+        let step_dv = self.cur_accel_sps2 * dt_s;
+        if (dv > 0.0 && step_dv >= dv) || (dv < 0.0 && step_dv <= dv) || dv.abs() < 1e-6 {
+            self.vel_sps = desired_v;
+            if dv.abs() < 1e-6 {
+                self.cur_accel_sps2 = 0.0;
+            }
+        } else {
+            self.vel_sps += step_dv;
         }
 
         let mut d_steps = self.vel_sps * dt_s;
@@ -371,6 +391,10 @@ impl MockMcu {
                 reg,
                 ok: true,
                 value: if reg == 0x06 { 0x2100_0000 } else { 0 },
+            },
+            Command::SetWifi { .. } => Response::Ack {
+                seq,
+                cmd: crate::packet::CMD_SET_WIFI,
             },
         }
     }

@@ -29,10 +29,16 @@ static const int8_t  AXIS_ENDSTOP_PIN[4] = { -1, -1, 39, -1 }; // Limit=39 (21/2
 #define STARDRIVE_TMC_SPI_MISO_PIN   4
 #define STARDRIVE_TMC_RSENSE_OHM     0.11f
 
-// Native ESP32 Wi-Fi SoftAP for Pi-free iPhone StarTrack travel mode (UDP port 4040)
+// Native ESP32 Wi-Fi SoftAP (fallback when away from home Wi-Fi) & mDNS hostname
 #define STARDRIVE_WIFI_AP_SSID       "StarDrive-MaxESP3"
 #define STARDRIVE_WIFI_AP_PASS       "stardrive"
+#define STARDRIVE_MDNS_HOST          "stardrive"
 #define STARDRIVE_UDP_PORT           4040
+
+// MaxESP3 Wemos D1 Mini (SWS) socket uses ESP32 Serial2 (RX=16, TX=17) — ready for future Wi-Fi offload!
+#define STARDRIVE_AUX_SERIAL_BRIDGE  1
+#define STARDRIVE_AUX_SERIAL_RX_PIN  16
+#define STARDRIVE_AUX_SERIAL_TX_PIN  17
 
 static inline void IRAM_ATTR board_fast_step_high(uint8_t axis) {
     uint8_t pin = AXIS_STEP_PIN[axis];

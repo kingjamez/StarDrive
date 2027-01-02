@@ -181,6 +181,44 @@ static void tmc_configure_axis(
     uint32_t chopconf = 3UL | (4UL << 4) | (4UL << 7) | (2UL << 15) | ((uint32_t)mres << 24) | (1UL << 28);
     if (vsense) chopconf |= (1UL << 17);
     tmc_spi_write_reg(axis, 0x6C, chopconf);
+
+    // COOLCONF (0x6D): StallGuard2 sensitivity (SGT = +6 balanced for telescope gears, sfilt = 1)
+    uint32_t coolconf = (6UL << 16) | (1UL << 24);
+    tmc_spi_write_reg(axis, 0x6D, coolconf);
+}
+
+// Poll TMC5160 / TMC2130 DRV_STATUS (0x6F) & GSTAT (0x01) -> SD_FAULT_* bitmask
+static uint8_t tmc_poll_health(uint8_t enable_mask, const volatile int64_t* vel_q16_arr) {
+    uint8_t flags = 0;
+    for (uint8_t ax = 0; ax < STARDRIVE_AXIS_COUNT; ++ax) {
+        if (AXIS_TMC_CS_PIN[ax] < 0) continue;
+        bool en = (enable_mask & (1U << ax)) != 0;
+        uint32_t drv = 0;
+        if (tmc_read_reg(ax, 0x6F, &drv)) {
+            bool otpw = ((drv >> 26) & 1UL) != 0;
+            bool ot   = ((drv >> 25) & 1UL) != 0;
+            bool s2g  = (((drv >> 27) & 3UL) != 0) || (((drv >> 12) & 3UL) != 0);
+            bool ol   = ((drv >> 29) & 3UL) != 0;
+            bool sg   = ((drv >> 24) & 1UL) != 0;
+            bool stst = ((drv >> 31) & 1UL) != 0;
+            if (otpw) flags |= SD_FAULT_OTPW;
+            if (ot)   flags |= SD_FAULT_OT;
+            if (s2g)  flags |= SD_FAULT_SHORT;
+            if (en && !stst && ol) flags |= SD_FAULT_OPEN_LOAD;
+            int64_t v = vel_q16_arr[ax];
+            if (v < 0) v = -v;
+            if (en && !stst && v > (200LL * 65536LL) && sg) {
+                flags |= SD_FAULT_STALL;
+            }
+        }
+        uint32_t gstat = 0;
+        if (tmc_read_reg(ax, 0x01, &gstat)) {
+            if ((gstat & 0x04UL) != 0) {
+                flags |= SD_FAULT_UV_CP;
+            }
+        }
+    }
+    return flags;
 }
 
 #else
@@ -327,6 +365,32 @@ static bool tmc_read_reg(uint8_t axis, uint8_t reg, uint32_t* out_val) {
     (void)reg;
     return false;
 #endif
+}
+
+// Poll TMC2209 DRV_STATUS (0x6F) & GSTAT (0x01) -> SD_FAULT_* bitmask
+static uint8_t tmc_poll_health(uint8_t enable_mask, const volatile int64_t* vel_q16_arr) {
+    (void)vel_q16_arr;
+    uint8_t flags = 0;
+#if STARDRIVE_TMC_SHARED_HW_UART
+    for (uint8_t ax = 0; ax < 2 && ax < STARDRIVE_AXIS_COUNT; ++ax) {
+        bool en = (enable_mask & (1U << ax)) != 0;
+        uint32_t drv = 0;
+        if (tmc_read_reg(ax, 0x6F, &drv)) {
+            if (drv & (1UL << 0)) flags |= SD_FAULT_OTPW;
+            if (drv & (1UL << 1)) flags |= SD_FAULT_OT;
+            if (drv & (0x0FUL << 2)) flags |= SD_FAULT_SHORT;
+            bool stst = ((drv >> 31) & 1UL) != 0;
+            if (en && !stst && (drv & (0x03UL << 6))) flags |= SD_FAULT_OPEN_LOAD;
+        }
+        uint32_t gstat = 0;
+        if (tmc_read_reg(ax, 0x01, &gstat)) {
+            if (gstat & 0x04UL) flags |= SD_FAULT_UV_CP;
+        }
+    }
+#else
+    (void)enable_mask;
+#endif
+    return flags;
 }
 
 #endif

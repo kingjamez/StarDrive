@@ -20,6 +20,7 @@ enum SdCmd : uint8_t {
     CMD_GET_TELEMETRY = 0x08,
     CMD_HEARTBEAT     = 0x09,
     CMD_READ_TMC      = 0x0A,
+    CMD_SET_WIFI      = 0x0B,
 };
 
 enum SdRsp : uint8_t {
@@ -29,6 +30,14 @@ enum SdRsp : uint8_t {
     RSP_TMC_REG   = 0x8A,
     RSP_ERROR     = 0xFF,
 };
+
+// Telemetry `fault_flags` bitmask (live TMC5160 / TMC2209 health & StallGuard)
+static const uint8_t SD_FAULT_OTPW      = (1U << 0); // Over-temp pre-warning (~120C)
+static const uint8_t SD_FAULT_OT        = (1U << 1); // Over-temp thermal shutdown (~150C)
+static const uint8_t SD_FAULT_SHORT     = (1U << 2); // Coil short to GND or supply
+static const uint8_t SD_FAULT_OPEN_LOAD = (1U << 3); // Open motor coil while running
+static const uint8_t SD_FAULT_STALL     = (1U << 4); // TMC5160 StallGuard2 stall detected
+static const uint8_t SD_FAULT_UV_CP     = (1U << 5); // Charge-pump undervoltage (VMOT missing)
 
 enum SdWatchdogMode : uint8_t {
     WD_STRICT_FAST    = 0, // 350 ms deadman stop (GoTo slews & 60 Hz drone tracking)

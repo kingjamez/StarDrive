@@ -64,12 +64,16 @@ enum SubCmd {
         #[arg(long)]
         mask: u8,
     },
-    /// Execute a relative microstep move and monitor live telemetry until idle.
+    /// Execute a relative microstep move on any axis (Az, Alt, Rotator, Focuser) and monitor until idle.
     Move {
         #[arg(long, default_value_t = 0)]
         az_steps: i32,
         #[arg(long, default_value_t = 0)]
         alt_steps: i32,
+        #[arg(long, default_value_t = 0)]
+        rot_steps: i32,
+        #[arg(long, default_value_t = 0)]
+        foc_steps: i32,
         #[arg(long, default_value_t = 4000)]
         max_vel: u32,
         #[arg(long, default_value_t = 8000)]
@@ -89,6 +93,13 @@ enum SubCmd {
     },
     /// Print live MCU telemetry snapshot.
     Telemetry,
+    /// Configure ESP32 Home Wi-Fi STA credentials (empty --ssid restores SoftAP-only mode).
+    SetWifi {
+        #[arg(long, default_value = "")]
+        ssid: String,
+        #[arg(long, default_value = "")]
+        pass: String,
+    },
     /// Probe TMC2209 UART registers (IOIN, GSTAT, IFCNT, CHOPCONF, DRV_STATUS) on axes 0..3.
     ProbeTmc,
     /// Guided 6-stage hardware motor bench test (safe with telescope tube removed).
@@ -645,17 +656,19 @@ fn main() -> Result<()> {
             let rsp = mcu.send_command(Command::EnableAxes { enable_mask: mask })?;
             println!("Enable mask 0b{mask:04b}: {rsp:?}");
         }
-        SubCmd::Move { az_steps, alt_steps, max_vel, accel } => {
+        SubCmd::Move { az_steps, alt_steps, rot_steps, foc_steps, max_vel, accel } => {
             let mut mask = 0u8;
             if az_steps != 0 { mask |= 1; }
             if alt_steps != 0 { mask |= 2; }
+            if rot_steps != 0 { mask |= 4; }
+            if foc_steps != 0 { mask |= 8; }
             mcu.send_command(Command::MoveRel {
                 axis_mask: mask,
-                delta_steps: [az_steps, alt_steps, 0, 0],
+                delta_steps: [az_steps, alt_steps, rot_steps, foc_steps],
                 max_vel_sps: max_vel,
                 accel_sps2: accel,
             })?;
-            println!("Moving Az={az_steps}, Alt={alt_steps}...");
+            println!("Moving Az={az_steps}, Alt={alt_steps}, Rot={rot_steps}, Foc={foc_steps}...");
             for _ in 0..200 {
                 thread::sleep(Duration::from_millis(100));
                 if let Response::Telemetry { telemetry, .. } = mcu.send_command(Command::GetTelemetry)? {
@@ -694,6 +707,18 @@ fn main() -> Result<()> {
         SubCmd::Telemetry => {
             let rsp = mcu.send_command(Command::GetTelemetry)?;
             println!("{rsp:#?}");
+            if let Response::Telemetry { telemetry, .. } = rsp {
+                let faults = telemetry.fault_labels();
+                if faults.is_empty() {
+                    println!("Driver health: OK ✓");
+                } else {
+                    println!("Driver health WARNINGS: {}", faults.join(", "));
+                }
+            }
+        }
+        SubCmd::SetWifi { ssid, pass } => {
+            let rsp = mcu.send_command(Command::SetWifi { ssid: ssid.clone(), password: pass })?;
+            println!("Wi-Fi config updated (ssid='{}'): {rsp:?}", ssid);
         }
         SubCmd::ProbeTmc => {
             let regs: &[(u8, &str)] = &[
