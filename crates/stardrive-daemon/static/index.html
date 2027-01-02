@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>StarDrive Observatory Console (Mode 4 / Mode 5)</title>
+<style>
+  :root {
+    --bg: #050202;
+    --panel: #140505;
+    --border: #5a1616;
+    --fg: #ff584e;
+    --dim: #a83c36;
+    --accent: #ff2e24;
+    --good: #ff8c42;
+  }
+  body.day {
+    --bg: #0a0f18;
+    --panel: #121b2c;
+    --border: #2c4166;
+    --fg: #e8f0ff;
+    --dim: #8aa0c4;
+    --accent: #38bdf8;
+    --good: #22c55e;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Mono", Menlo, monospace;
+    user-select: none; overflow-x: hidden;
+  }
+  .topbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 800; font-size: 15px; letter-spacing: 0.5px; }
+  .pill {
+    font-size: 11px; font-weight: 700; padding: 4px 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+  }
+  .pill.good { border-color: var(--good); color: var(--good); }
+  .pill.warn { border-color: var(--accent); color: var(--accent); }
+  .spacer { flex: 1; }
+  button, select, input {
+    font-family: inherit; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+    font-size: 12px; font-weight: 700; cursor: pointer;
+  }
+  button:active { transform: scale(0.97); }
+  button.primary { border-color: var(--accent); background: rgba(255,46,36,0.16); }
+  body.day button.primary { background: rgba(56,189,248,0.18); }
+  button.good { border-color: var(--good); color: var(--good); }
+  button.estop {
+    background: #b91c1c; border-color: #ef4444; color: #fff; font-weight: 900; padding: 8px 16px;
+  }
+  .grid {
+    display: grid; grid-template-columns: 1.15fr 1fr; gap: 10px; padding: 10px;
+  }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px; display: flex; flex-direction: column; gap: 9px;
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px;
+  }
+  .viewport {
+    position: relative; width: 100%; aspect-ratio: 4/3; background: #000;
+    border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  }
+  .viewport img, .viewport canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+  }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .row > * { flex: 1; min-width: 72px; }
+  .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .stat {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 8px; text-align: center;
+  }
+  .stat .k { font-size: 10px; color: var(--dim); }
+  .stat .v { font-size: 14px; font-weight: 800; margin-top: 2px; }
+  canvas.graph {
+    width: 100%; height: 112px; background: #000; border: 1px solid var(--border); border-radius: 8px;
+  }
+  .pad {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; max-width: 280px; margin: 0 auto;
+  }
+  .pad button { padding: 14px 6px; font-size: 13px; }
+  .small { font-size: 11px; color: var(--dim); }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <span class="brand">STARDRIVE</span>
+    <span id="modeBadge" class="pill good">MODE 4/5</span>
+    <span id="mcuBadge" class="pill">MCU: ...</span>
+    <span id="phaseBadge" class="pill">IDLE</span>
+    <span id="rmsBadge" class="pill">RMS: --</span>
+    <span class="spacer"></span>
+    <button onclick="toggleTheme()">RED / DAY</button>
+    <button class="estop" onclick="eStop()">E-STOP</button>
+  </div>
+
+  <div class="grid">
+    <!-- LEFT COLUMN: Dual Camera Live View + PHD2 Multi-Star Guiding Graph -->
+    <div class="card">
+      <div class="card-title">
+        <span id="camViewLabel">Guide Camera (Multi-Star Autoguider)</span>
+        <div style="display:flex;gap:6px">
+          <button id="btnViewGuide" class="primary" onclick="setPreview('guide')">Guide Cam</button>
+          <button id="btnViewWide" onclick="setPreview('wide')">Wide Cam</button>
+        </div>
+      </div>
+
+      <div class="viewport">
+        <img id="camImg" alt="Live Sky"/>
+        <canvas id="starOverlay" width="640" height="480"></canvas>
+      </div>
+
+      <div class="stat-grid">
+        <div class="stat"><div class="k">LOCKED STARS</div><div id="stStars" class="v">0</div></div>
+        <div class="stat"><div class="k">TOTAL RMS</div><div id="stRms" class="v">--</div></div>
+        <div class="stat"><div class="k">DEROTATOR ERR</div><div id="stRot" class="v">--</div></div>
+      </div>
+
+      <canvas id="guideGraph" class="graph" width="520" height="112"></canvas>
+
+      <div class="row">
+        <button class="good" onclick="autoStartGuider()">Auto-Cal &amp; Lock Guider</button>
+        <button onclick="lockGuiderOnly()">Lock Current Stars</button>
+        <button onclick="stopGuider()">Stop Guider</button>
+      </div>
+
+      <div class="small" id="camStatus">Discovering RPi IMX296 CSI, ZWO ASI, SVBONY &amp; Sim cameras...</div>
+    </div>
+
+    <!-- RIGHT COLUMN: Target GoTo, Dual Camera Assignment, Slew Pad & Aux -->
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <div class="card">
+        <div class="card-title">
+          <span>Target GoTo &amp; Self-Refining Mount</span>
+          <span id="refineTag" class="small">Refinements: 0</span>
+        </div>
+
+        <div class="row">
+          <button onclick="gotoTarget(83.82, -5.39, 'M42')">M42 Orion</button>
+          <button onclick="gotoTarget(10.68, 41.27, 'M31')">M31</button>
+          <button onclick="gotoTarget(56.75, 24.12, 'M45')">M45</button>
+          <button onclick="gotoTarget(250.42, 36.46, 'M13')">M13</button>
+        </div>
+        <div class="row">
+          <input id="inRa" type="number" step="0.01" value="83.82" placeholder="RA deg"/>
+          <input id="inDec" type="number" step="0.01" value="-5.39" placeholder="Dec deg"/>
+          <button class="primary" onclick="gotoCustom()">GoTo RA/Dec</button>
+        </div>
+        <div class="stat-grid">
+          <div class="stat"><div class="k">AZ POS</div><div id="stAzPos" class="v">0</div></div>
+          <div class="stat"><div class="k">ALT POS</div><div id="stAltPos" class="v">0</div></div>
+          <div class="stat"><div class="k">RESIDUAL</div><div id="stErr" class="v">--</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Manual Slew &amp; Focuser / Derotator</span>
+          <button id="btnEnable" onclick="toggleEnable()">Enable Motors</button>
+        </div>
+        <div class="pad">
+          <div></div>
+          <button onpointerdown="slew(0, 1)" onpointerup="stopSlew()" onpointerleave="stopSlew()">▲ ALT+</button>
+          <div></div>
+          <button onpointerdown="slew(-1, 0)" onpointerup="stopSlew()" onpointerleave="stopSlew()">◄ AZ-</button>
+          <button class="primary" onclick="stopSlew()">STOP</button>
+          <button onpointerdown="slew(1, 0)" onpointerup="stopSlew()" onpointerleave="stopSlew()">AZ+ ►</button>
+          <div></div>
+          <button onpointerdown="slew(0, -1)" onpointerup="stopSlew()" onpointerleave="stopSlew()">▼ ALT-</button>
+          <div></div>
+        </div>
+        <div class="row">
+          <span class="small" style="flex:0 0 auto">Speed:</span>
+          <input id="slewSps" type="range" min="100" max="24000" step="100" value="3200"/>
+          <span id="slewLbl" class="small" style="flex:0 0 68px;text-align:right">3200 sps</span>
+        </div>
+        <div class="row">
+          <button onclick="nudgeAux(3, -500)">Foc IN</button>
+          <button onclick="nudgeAux(3, 500)">Foc OUT</button>
+          <button onclick="nudgeAux(2, -400)">Rot -</button>
+          <button onclick="nudgeAux(2, 400)">Rot +</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Mode 4 / Mode 5 Camera Slots (IMX296 · ZWO ASI · SVBONY)</span>
+          <button onclick="refreshCameras()">Rescan</button>
+        </div>
+        <div class="row">
+          <span class="small" style="flex:0 0 84px">Guide Cam:</span>
+          <select id="selGuide"></select>
+          <button class="primary" style="flex:0 0 70px" onclick="assignCam('guide')">Set</button>
+        </div>
+        <div class="row">
+          <span class="small" style="flex:0 0 84px">Wide Cam:</span>
+          <select id="selWide"></select>
+          <button class="primary" style="flex:0 0 70px" onclick="assignCam('wide')">Set</button>
+        </div>
+        <div class="row">
+          <span class="small" style="flex:0 0 84px">Exp / Gain:</span>
+          <input id="inExpMs" type="number" value="500" min="5" max="10000"/>
+          <input id="inGain" type="number" value="220" min="0" max="600"/>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+let activePreview = 'guide';
+let motorsEnabled = false;
+let nightRed = true;
+let lastStatus = null;
+
+const slewSlider = document.getElementById('slewSps');
+slewSlider.addEventListener('input', () => {
+  document.getElementById('slewLbl').textContent = slewSlider.value + ' sps';
+});
+
+function toggleTheme() {
+  nightRed = !nightRed;
+  document.body.classList.toggle('day', !nightRed);
+}
+
+function setPreview(role) {
+  activePreview = role;
+  document.getElementById('btnViewGuide').classList.toggle('primary', role === 'guide');
+  document.getElementById('btnViewWide').classList.toggle('primary', role === 'wide');
+  document.getElementById('camViewLabel').textContent =
+    role === 'guide' ? 'Guide Camera (Multi-Star Autoguider)' : 'Wide Camera (Mode 5 Plate Solver)';
+}
+
+async function apiPost(path, body) {
+  const r = await fetch(path, {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(body || {})
+  });
+  return r.ok ? r.json().catch(() => ({})) : null;
+}
+
+async function eStop() {
+  await apiPost('/api/guider/stop', {});
+  await apiPost('/api/stop', { hard: false });
+  await apiPost('/api/enable', { enable_mask: 0 });
+}
+
+async function toggleEnable() {
+  await apiPost('/api/enable', { enable_mask: motorsEnabled ? 0 : 15 });
+}
+
+async function slew(azSign, altSign) {
+  const v = Number(slewSlider.value);
+  await apiPost('/api/velocity', { vel_sps: [azSign * v, altSign * v, 0, 0], sidereal_coast: false });
+}
+
+async function stopSlew() {
+  await apiPost('/api/stop', { hard: false });
+}
+
+async function nudgeAux(axis, delta) {
+  const deltas = [0, 0, 0, 0];
+  deltas[axis] = delta;
+  await apiPost('/api/move_rel', { axis_mask: (1 << axis), delta_steps: deltas, max_vel_sps: 1200, accel_sps2: 2400 });
+}
+
+async function gotoTarget(ra, dec, name) {
+  document.getElementById('inRa').value = ra;
+  document.getElementById('inDec').value = dec;
+  await apiPost('/api/mount/goto', { ra_deg: ra, dec_deg: dec });
+}
+
+async function gotoCustom() {
+  const ra = Number(document.getElementById('inRa').value);
+  const dec = Number(document.getElementById('inDec').value);
+  await apiPost('/api/mount/goto', { ra_deg: ra, dec_deg: dec });
+}
+
+async function autoStartGuider() {
+  await apiPost('/api/guider/autostart', {});
+}
+
+async function lockGuiderOnly() {
+  await apiPost('/api/guider/lock_live', {});
+}
+
+async function stopGuider() {
+  await apiPost('/api/guider/stop', {});
+}
+
+async function refreshCameras() {
+  const r = await fetch('/api/cameras');
+  if (!r.ok) return;
+  const d = await r.json();
+  const fill = (id, cur) => {
+    const sel = document.getElementById(id);
+    sel.innerHTML = '<option value="">(Unassigned)</option>';
+    for (const c of d.discovered) {
+      const opt = document.createElement('option');
+      opt.value = c.id;
+      opt.textContent = `${c.name} [${c.id}]`;
+      if (c.id === cur) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  };
+  fill('selGuide', d.guide_camera_id || '');
+  fill('selWide', d.wide_camera_id || '');
+  document.getElementById('modeBadge').textContent = d.wide_camera_id ? 'MODE 5 (DUAL CAM)' : 'MODE 4 (GUIDE CAM)';
+  document.getElementById('camStatus').textContent =
+    `Found ${d.discovered.length} camera(s) | Guide: ${d.guide_camera_id || 'none'} | Wide: ${d.wide_camera_id || 'iPhone/none'}`;
+}
+
+async function assignCam(role) {
+  const id = document.getElementById(role === 'guide' ? 'selGuide' : 'selWide').value;
+  await apiPost('/api/cameras/assign', {
+    role,
+    camera_id: id,
+    exposure_ms: Number(document.getElementById('inExpMs').value) || 500,
+    gain: Number(document.getElementById('inGain').value) || 220,
+    bin: 1
+  });
+  await refreshCameras();
+}
+
+function drawStarsOverlay(stars, fw, fh) {
+  const cv = document.getElementById('starOverlay');
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!stars || !stars.length || !fw || !fh) return;
+  const sx = cv.width / fw, sy = cv.height / fh;
+  ctx.strokeStyle = nightRed ? '#ff8c42' : '#22c55e';
+  ctx.lineWidth = 2;
+  ctx.font = '11px monospace';
+  ctx.fillStyle = ctx.strokeStyle;
+  stars.forEach((s, idx) => {
+    const x = s.x * sx, y = s.y * sy;
+    ctx.beginPath(); ctx.arc(x, y, 10, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillText(`#${idx+1}`, x + 12, y - 4);
+  });
+}
+
+function drawGuideGraph(hist) {
+  const cv = document.getElementById('guideGraph');
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height, mid = H / 2;
+  ctx.clearRect(0, 0, W, H);
+  // Gridlines at +/- 2" and 0"
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+  ctx.lineWidth = 1;
+  [0.2, 0.5, 0.8].forEach(f => {
+    ctx.beginPath(); ctx.moveTo(0, H * f); ctx.lineTo(W, H * f); ctx.stroke();
+  });
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.font = '10px monospace';
+  ctx.fillText('+3"', 4, 12); ctx.fillText(' 0"', 4, mid - 3); ctx.fillText('-3"', 4, H - 4);
+  if (!hist || hist.length < 2) return;
+  const scale = (H * 0.42) / 3.0; // +/- 3 arcsec full scale
+  const plot = (key, color) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    hist.forEach((pt, i) => {
+      const x = (i / Math.max(1, hist.length - 1)) * (W - 24) + 20;
+      const y = mid - Math.max(-4, Math.min(4, pt[key])) * scale;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  plot('az', nightRed ? '#ff3b30' : '#38bdf8');
+  plot('alt', nightRed ? '#ff9f43' : '#22c55e');
+}
+
+async function pollLoop() {
+  try {
+    const [stR, histR] = await Promise.all([fetch('/api/status'), fetch('/api/guider/history')]);
+    if (stR.ok) {
+      const st = await stR.json();
+      lastStatus = st;
+      document.getElementById('mcuBadge').textContent =
+        st.mcu_info ? `MCU: ${st.mcu_info.board_id === 99 ? 'MockMCU' : 'Board #' + st.mcu_info.board_id}` : 'MCU: Offline';
+      document.getElementById('phaseBadge').textContent = st.mount.phase.toUpperCase();
+      document.getElementById('refineTag').textContent = `Refinements: ${st.mount.calibration_refinements}`;
+      if (st.mcu_telemetry) {
+        motorsEnabled = (st.mcu_telemetry.enable_mask & 3) !== 0;
+        document.getElementById('btnEnable').textContent = motorsEnabled ? 'Motors ON' : 'Enable Motors';
+        document.getElementById('stAzPos').textContent = st.mcu_telemetry.pos_steps[0];
+        document.getElementById('stAltPos').textContent = st.mcu_telemetry.pos_steps[1];
+      }
+      document.getElementById('stErr').textContent =
+        st.mount.last_error_deg ? (st.mount.last_error_deg * 60).toFixed(1) + "'" : '--';
+      if (st.guider) {
+        document.getElementById('stStars').textContent = `${st.guider.locked_stars}/${st.guider.reference_stars}`;
+        document.getElementById('stRms').textContent = st.guider.rms_total_arcsec.toFixed(2) + '"';
+        document.getElementById('stRot').textContent = st.guider.err_rot_deg.toFixed(3) + '°';
+        document.getElementById('rmsBadge').textContent = `RMS: ${st.guider.rms_total_arcsec.toFixed(2)}"`;
+      }
+    }
+    if (histR.ok) {
+      const h = await histR.json();
+      drawGuideGraph(h.points);
+      const stars = activePreview === 'guide' ? h.guide_stars : h.wide_stars;
+      const fw = activePreview === 'guide' ? h.guide_width : h.wide_width;
+      const fh = activePreview === 'guide' ? h.guide_height : h.wide_height;
+      drawStarsOverlay(stars, fw, fh);
+    }
+    document.getElementById('camImg').src =
+      `/api/cameras/${activePreview}/preview?red=${nightRed ? 1 : 0}&t=${Date.now()}`;
+  } catch (e) {}
+}
+
+refreshCameras();
+setInterval(pollLoop, 600);
+</script>
+</body>
+</html>

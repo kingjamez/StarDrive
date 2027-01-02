@@ -4,6 +4,7 @@ members = [
     "crates/stardrive-proto",
     "crates/stardrive-mount",
     "crates/stardrive-guider",
+    "crates/stardrive-cam",
     "crates/stardrive-drone",
     "crates/stardrive-daemon",
     "crates/stardrive-cli",

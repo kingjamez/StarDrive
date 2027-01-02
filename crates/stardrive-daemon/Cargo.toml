@@ -10,6 +10,7 @@ chrono.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+stardrive-cam = { path = "../stardrive-cam" }
 stardrive-drone = { path = "../stardrive-drone" }
 stardrive-guider = { path = "../stardrive-guider" }
 stardrive-mount = { path = "../stardrive-mount" }

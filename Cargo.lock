@@ -936,6 +936,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "stardrive-cam"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+]
+
+[[package]]
 name = "stardrive-cli"
 version = "0.1.0"
 dependencies = [
@@ -959,6 +968,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "stardrive-cam",
  "stardrive-drone",
  "stardrive-guider",
  "stardrive-mount",
