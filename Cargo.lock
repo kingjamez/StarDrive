@@ -944,6 +944,7 @@ dependencies = [
  "clap",
  "nalgebra",
  "stardrive-drone",
+ "stardrive-guider",
  "stardrive-mount",
  "stardrive-proto",
 ]
@@ -959,6 +960,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stardrive-drone",
+ "stardrive-guider",
  "stardrive-mount",
  "stardrive-proto",
  "tokio",
@@ -973,6 +975,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+ "stardrive-proto",
+]
+
+[[package]]
+name = "stardrive-guider"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "nalgebra",
+ "serde",
+ "stardrive-mount",
  "stardrive-proto",
 ]
 

@@ -26,6 +26,20 @@ pub struct GotoConfig {
     pub track_watchdog: WatchdogMode,
     /// Drive Axis 2 (`Z`) as a field derotator when `derotator_steps_per_deg > 0.0`.
     pub derotator_steps_per_deg: f64,
+    /// Polarity of Axis 2 field derotator (`+1.0` or `-1.0`).
+    #[serde(default = "default_rot_polarity")]
+    pub derotator_polarity: f64,
+    /// Automatically refine `az_steps_per_deg` & `alt_steps_per_deg` from measured vs. commanded GoTo hops!
+    #[serde(default = "default_true")]
+    pub refine_calibration_on_goto: bool,
+}
+
+fn default_rot_polarity() -> f64 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for GotoConfig {
@@ -38,15 +52,20 @@ impl Default for GotoConfig {
             max_guide_trim_dps: 0.05,
             track_watchdog: WatchdogMode::StrictFast,
             derotator_steps_per_deg: 0.0,
+            derotator_polarity: 1.0,
+            refine_calibration_on_goto: true,
         }
     }
 }
 
-/// Optional additive velocity trim from PHD2-style multi-star autoguiding (e.g. `StarStack` guider!).
+/// Optional additive velocity trim from PHD2-style multi-star autoguiding (finder / OAG camera).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct GuideVelocityTrim {
     pub az_dps: f64,
     pub alt_dps: f64,
+    /// Closed-loop optical field-rotation velocity trim (deg/sec) for Axis 2 derotator when present.
+    #[serde(default)]
+    pub rot_dps: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +83,20 @@ pub struct MountStatus {
     pub last_solved_sky: Option<EquatorialCoord>,
     pub goto_iteration: u8,
     pub last_error_deg: f64,
+    pub calibration_refinements: u32,
     pub tracking_rates: Option<TiltedTrackingRates>,
     pub mcu_telemetry: Option<Telemetry>,
+}
+
+/// Bookkeeping for a commanded GoTo hop so the next plate solve can refine motor gear ratios online.
+#[derive(Debug, Clone, Copy)]
+struct PendingGotoHop {
+    start_az_deg: f64,
+    start_alt_deg: f64,
+    cmd_az_steps: f64,
+    cmd_alt_steps: f64,
+    az_reversed: bool,
+    alt_reversed: bool,
 }
 
 /// Stateful encoder-free telescope mount controller.
@@ -78,6 +109,8 @@ pub struct MountController {
     last_solved_sky: Option<EquatorialCoord>,
     goto_iteration: u8,
     last_error_deg: f64,
+    calibration_refinements: u32,
+    pending_hop: Option<PendingGotoHop>,
     last_rates: Option<TiltedTrackingRates>,
     last_telemetry: Option<Telemetry>,
     last_az_dir: f64,
@@ -96,6 +129,8 @@ impl MountController {
             last_solved_sky: None,
             goto_iteration: 0,
             last_error_deg: 0.0,
+            calibration_refinements: 0,
+            pending_hop: None,
             last_rates: None,
             last_telemetry: None,
             last_az_dir: 0.0,
@@ -111,6 +146,7 @@ impl MountController {
             last_solved_sky: self.last_solved_sky,
             goto_iteration: self.goto_iteration,
             last_error_deg: self.last_error_deg,
+            calibration_refinements: self.calibration_refinements,
             tracking_rates: self.last_rates,
             mcu_telemetry: self.last_telemetry.clone(),
         }
@@ -126,6 +162,7 @@ impl MountController {
     ) -> Result<MountStatus> {
         self.target = Some(target);
         self.goto_iteration = 0;
+        self.pending_hop = None;
         if let Some(solved) = current_solved_sky {
             self.on_plate_solve(solved, utc, mcu)
         } else {
@@ -156,6 +193,49 @@ impl MountController {
         let up = self.calibration.mount_up_vec();
         let (cur_az, cur_alt) = enu_to_mount_az_alt(eq_to_enu(solved_sky, &self.observer, utc), up);
         let (tgt_az, tgt_alt) = enu_to_mount_az_alt(eq_to_enu(target, &self.observer, utc), up);
+
+        // Online self-learning calibration refinement: compare actual vs. commanded hop displacement!
+        if self.config.refine_calibration_on_goto {
+            if let Some(hop) = self.pending_hop.take() {
+                let mut refined_any = false;
+                let actual_d_az = shortest_angle_diff_deg(cur_az, hop.start_az_deg);
+                let actual_d_alt = cur_alt - hop.start_alt_deg;
+                let eff_az_steps = (hop.cmd_az_steps.abs()
+                    - if hop.az_reversed { self.calibration.az_backlash_steps } else { 0.0 })
+                .max(0.0);
+                let eff_alt_steps = (hop.cmd_alt_steps.abs()
+                    - if hop.alt_reversed { self.calibration.alt_backlash_steps } else { 0.0 })
+                .max(0.0);
+
+                // Only refine axes with clean angular motion (>= 0.35 deg) and sane ratio (within +/- 30%)
+                if actual_d_az.abs() >= 0.35 && eff_az_steps >= 200.0 {
+                    let measured = eff_az_steps / actual_d_az.abs();
+                    let ratio = measured / self.calibration.az_steps_per_deg.max(1.0);
+                    if (0.70..=1.30).contains(&ratio) {
+                        // Strong EMA weight (0.65) on large clean slews so 1st hop locks gear ratio fast
+                        let alpha = if actual_d_az.abs() >= 2.0 { 0.65 } else { 0.40 };
+                        self.calibration.az_steps_per_deg =
+                            (1.0 - alpha) * self.calibration.az_steps_per_deg + alpha * measured;
+                        refined_any = true;
+                    }
+                }
+                if actual_d_alt.abs() >= 0.35 && eff_alt_steps >= 200.0 {
+                    let measured = eff_alt_steps / actual_d_alt.abs();
+                    let ratio = measured / self.calibration.alt_steps_per_deg.max(1.0);
+                    if (0.70..=1.30).contains(&ratio) {
+                        let alpha = if actual_d_alt.abs() >= 2.0 { 0.65 } else { 0.40 };
+                        self.calibration.alt_steps_per_deg =
+                            (1.0 - alpha) * self.calibration.alt_steps_per_deg + alpha * measured;
+                        refined_any = true;
+                    }
+                }
+                if refined_any {
+                    self.calibration_refinements += 1;
+                }
+            }
+        } else {
+            self.pending_hop = None;
+        }
 
         let d_az = shortest_angle_diff_deg(tgt_az, cur_az);
         let d_alt = tgt_alt - cur_alt;
@@ -216,7 +296,8 @@ impl MountController {
         let mut alt_steps = d_alt * self.calibration.alt_steps_per_deg * self.calibration.alt_polarity;
 
         let az_dir = az_steps.signum();
-        if self.last_az_dir != 0.0 && az_dir != 0.0 && az_dir != self.last_az_dir {
+        let az_reversed = self.last_az_dir != 0.0 && az_dir != 0.0 && az_dir != self.last_az_dir;
+        if az_reversed {
             az_steps += az_dir * self.calibration.az_backlash_steps;
         }
         if az_dir != 0.0 {
@@ -224,12 +305,22 @@ impl MountController {
         }
 
         let alt_dir = alt_steps.signum();
-        if self.last_alt_dir != 0.0 && alt_dir != 0.0 && alt_dir != self.last_alt_dir {
+        let alt_reversed = self.last_alt_dir != 0.0 && alt_dir != 0.0 && alt_dir != self.last_alt_dir;
+        if alt_reversed {
             alt_steps += alt_dir * self.calibration.alt_backlash_steps;
         }
         if alt_dir != 0.0 {
             self.last_alt_dir = alt_dir;
         }
+
+        self.pending_hop = Some(PendingGotoHop {
+            start_az_deg: cur_az,
+            start_alt_deg: cur_alt,
+            cmd_az_steps: az_steps,
+            cmd_alt_steps: alt_steps,
+            az_reversed,
+            alt_reversed,
+        });
 
         let avg_spd = 0.5 * (self.calibration.az_steps_per_deg + self.calibration.alt_steps_per_deg);
         let max_vel_sps = (self.config.max_slew_dps * avg_spd).clamp(100.0, 60_000.0) as u32;
@@ -299,7 +390,10 @@ impl MountController {
         vel_sps[0] = az_dps * self.calibration.az_steps_per_deg * self.calibration.az_polarity;
         vel_sps[1] = alt_dps * self.calibration.alt_steps_per_deg * self.calibration.alt_polarity;
         if self.config.derotator_steps_per_deg > 0.0 {
-            vel_sps[2] = rates.field_rot_deg_per_sec * self.config.derotator_steps_per_deg;
+            let rot_dps =
+                rates.field_rot_deg_per_sec + guide_trim.rot_dps.clamp(-trim_cap, trim_cap);
+            vel_sps[2] =
+                rot_dps * self.config.derotator_steps_per_deg * self.config.derotator_polarity;
         }
 
         mcu.send_command(Command::SetVelocity {
@@ -419,6 +513,93 @@ mod tests {
             track_err_deg < 0.005,
             "Tilted sidereal tracking drifted too far: err={track_err_deg:.4}° ({:.1}\")",
             track_err_deg * 3600.0
+        );
+    }
+
+    #[test]
+    fn online_goto_refinement_learns_true_gear_ratios_from_rough_initial_guess() {
+        let obs = ObserverLocation::default();
+        let mut utc = Utc.with_ymd_and_hms(2026, 12, 31, 4, 0, 0).unwrap();
+
+        let true_up = Vector3::new(0.0, 0.0, 1.0);
+        let true_az_spd = 3000.0;
+        let true_alt_spd = 2500.0;
+
+        // Start intentionally 15% wrong on both gear ratios!
+        let rough_cal = MountCalibration {
+            calibrated: true,
+            az_steps_per_deg: true_az_spd * 0.85,
+            alt_steps_per_deg: true_alt_spd * 1.15,
+            az_polarity: 1.0,
+            alt_polarity: 1.0,
+            az_backlash_steps: 0.0,
+            alt_backlash_steps: 0.0,
+            mount_up_enu: [0.0, 0.0, 1.0],
+            base_tilt_deg: 0.0,
+            axis_orthogonality_deg: 90.0,
+        };
+
+        let mcu = Arc::new(Mutex::new(MockMcu::new(MockMcuConfig {
+            max_vel_sps: [60_000.0; MAX_AXES],
+            max_accel_sps2: [80_000.0; MAX_AXES],
+            backlash_steps: [0.0; MAX_AXES],
+        })));
+        let mut transport = MockTransport::new(Arc::clone(&mcu));
+        transport
+            .send_command(Command::EnableAxes { enable_mask: 0b0011 })
+            .unwrap();
+
+        let current_sky = |mcu_arc: &Arc<Mutex<MockMcu>>, now: DateTime<Utc>| -> EquatorialCoord {
+            let m = mcu_arc.lock().unwrap();
+            let az = 120.0 + m.physical_output_steps(0) / true_az_spd;
+            let alt = 30.0 + m.physical_output_steps(1) / true_alt_spd;
+            let v_m = Vector3::new(
+                alt.to_radians().cos() * az.to_radians().sin(),
+                alt.to_radians().cos() * az.to_radians().cos(),
+                alt.to_radians().sin(),
+            );
+            let v_eq = rot_enu_from_eq(&obs, now).transpose() * (rot_mount_from_enu(true_up).transpose() * v_m);
+            EquatorialCoord::new(
+                v_eq.y.atan2(v_eq.x).to_degrees().rem_euclid(360.0),
+                v_eq.z.clamp(-1.0, 1.0).asin().to_degrees(),
+            )
+        };
+
+        let mut ctrl = MountController::new(obs, rough_cal, GotoConfig::default());
+        let target = EquatorialCoord::new(83.82, -5.39);
+        let init_sky = current_sky(&mcu, utc);
+        ctrl.start_goto(target, Some(init_sky), utc, &mut transport).unwrap();
+
+        for _ in 0..5 {
+            if ctrl.status().phase == GotoPhase::Tracking {
+                break;
+            }
+            for _ in 0..200 {
+                mcu.lock().unwrap().step_time(0.1);
+                utc += Duration::milliseconds(100);
+                if ctrl.poll_slew_complete(&mut transport).unwrap() {
+                    break;
+                }
+            }
+            if ctrl.status().phase == GotoPhase::AwaitingPlateSolve {
+                let solved = current_sky(&mcu, utc);
+                ctrl.on_plate_solve(solved, utc, &mut transport).unwrap();
+            }
+        }
+
+        assert_eq!(ctrl.status().phase, GotoPhase::Tracking);
+        assert!(ctrl.status().calibration_refinements >= 1);
+        assert!(
+            (ctrl.calibration.az_steps_per_deg - true_az_spd).abs() < 120.0,
+            "Az gear ratio did not refine cleanly: got {:.1}, true {:.1}",
+            ctrl.calibration.az_steps_per_deg,
+            true_az_spd
+        );
+        assert!(
+            (ctrl.calibration.alt_steps_per_deg - true_alt_spd).abs() < 120.0,
+            "Alt gear ratio did not refine cleanly: got {:.1}, true {:.1}",
+            ctrl.calibration.alt_steps_per_deg,
+            true_alt_spd
         );
     }
 }

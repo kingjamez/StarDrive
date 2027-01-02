@@ -11,6 +11,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stardrive-drone = { path = "../stardrive-drone" }
+stardrive-guider = { path = "../stardrive-guider" }
 stardrive-mount = { path = "../stardrive-mount" }
 stardrive-proto = { path = "../stardrive-proto" }
 tokio.workspace = true

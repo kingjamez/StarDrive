@@ -1,0 +1,14 @@
+[package]
+name = "stardrive-guider"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+nalgebra.workspace = true
+serde.workspace = true
+stardrive-mount = { path = "../stardrive-mount" }
+stardrive-proto = { path = "../stardrive-proto" }
+
+[dev-dependencies]
+chrono.workspace = true

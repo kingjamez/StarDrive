@@ -14,10 +14,14 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use stardrive_drone::{DroneDetection, DroneTrackTelemetry, DroneTrackerConfig, DroneTrackerController};
+use stardrive_guider::{
+    calibrate_guide_camera, AutoGuider, GuideCameraCalibration, GuideStar, GuiderConfig,
+    GuiderTelemetry,
+};
 use stardrive_mount::{
     EquatorialCoord, GotoConfig, GotoPhase, GuideVelocityTrim, MountCalibration, MountController,
     MountStatus, ObserverLocation,
@@ -74,6 +78,8 @@ struct DaemonConfigFile {
     #[serde(default)]
     goto: GotoConfig,
     #[serde(default)]
+    guider: GuiderConfig,
+    #[serde(default)]
     drone: DroneTrackerConfig,
     #[serde(default)]
     drivers: Vec<DriverConfig>,
@@ -85,6 +91,7 @@ impl Default for DaemonConfigFile {
             observer: ObserverLocation::default(),
             calibration: MountCalibration::default(),
             goto: GotoConfig::default(),
+            guider: GuiderConfig::default(),
             drone: DroneTrackerConfig::default(),
             drivers: vec![
                 DriverConfig { axis: 0, run_ma: 850, hold_ma: 400, microsteps: 64, stealth_chop: true },
@@ -99,8 +106,11 @@ struct SharedState {
     mock_ref: Option<Arc<Mutex<MockMcu>>>,
     pong: Option<PongInfo>,
     mount: MountController,
+    guider_cfg: GuiderConfig,
+    guider: Option<AutoGuider>,
     drone: DroneTrackerController,
     pending_guide_trim: GuideVelocityTrim,
+    last_guide_trim_utc: Option<DateTime<Utc>>,
     last_drone_tel: Option<DroneTrackTelemetry>,
 }
 
@@ -110,6 +120,8 @@ struct StatusResponse {
     mcu_telemetry: Option<Telemetry>,
     mount: MountStatus,
     calibration: MountCalibration,
+    guider_calibration: Option<GuideCameraCalibration>,
+    guider: Option<GuiderTelemetry>,
     drone: Option<DroneTrackTelemetry>,
 }
 
@@ -151,6 +163,68 @@ struct PlateSolveReq {
     dec_deg: f64,
 }
 
+#[derive(Deserialize)]
+struct GuiderCalibrateReq {
+    az_nudge_deg: f64,
+    az_shift_px: [f64; 2],
+    alt_nudge_deg: f64,
+    alt_shift_px: [f64; 2],
+    #[serde(default = "default_guide_w")]
+    width: usize,
+    #[serde(default = "default_guide_h")]
+    height: usize,
+}
+
+fn default_guide_w() -> usize {
+    640
+}
+
+fn default_guide_h() -> usize {
+    480
+}
+
+#[derive(Deserialize)]
+struct GuiderLockReq {
+    #[serde(default)]
+    stars: Option<Vec<GuideStar>>,
+    #[serde(default)]
+    frame_u8: Option<Vec<u8>>,
+    #[serde(default = "default_guide_w")]
+    width: usize,
+    #[serde(default = "default_guide_h")]
+    height: usize,
+}
+
+#[derive(Serialize)]
+struct GuiderLockResp {
+    locked_stars: usize,
+}
+
+#[derive(Deserialize)]
+struct GuiderFrameReq {
+    #[serde(default)]
+    stars: Option<Vec<GuideStar>>,
+    #[serde(default)]
+    frame_u8: Option<Vec<u8>>,
+    #[serde(default = "default_guide_w")]
+    width: usize,
+    #[serde(default = "default_guide_h")]
+    height: usize,
+    #[serde(default = "default_guide_dt")]
+    dt_s: f64,
+}
+
+fn default_guide_dt() -> f64 {
+    0.5
+}
+
+#[derive(Serialize)]
+struct GuiderStatusResp {
+    calibrated: bool,
+    calibration: Option<GuideCameraCalibration>,
+    telemetry: Option<GuiderTelemetry>,
+}
+
 async fn api_status(State(st): State<Arc<Mutex<SharedState>>>) -> Json<StatusResponse> {
     let mut g = st.lock().unwrap();
     let mcu_telemetry = match g.mcu.send_command(Command::GetTelemetry) {
@@ -162,6 +236,8 @@ async fn api_status(State(st): State<Arc<Mutex<SharedState>>>) -> Json<StatusRes
         mcu_telemetry,
         mount: g.mount.status(),
         calibration: g.mount.calibration.clone(),
+        guider_calibration: g.guider.as_ref().map(|gd| gd.calibration),
+        guider: g.guider.as_ref().and_then(|gd| gd.last_telemetry().cloned()),
         drone: g.last_drone_tel,
     })
 }
@@ -254,7 +330,92 @@ async fn api_mount_guide_trim(
 ) -> StatusCode {
     let mut g = st.lock().unwrap();
     g.pending_guide_trim = req;
+    g.last_guide_trim_utc = Some(Utc::now());
     StatusCode::OK
+}
+
+async fn api_guider_calibrate(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<GuiderCalibrateReq>,
+) -> Result<Json<GuideCameraCalibration>, StatusCode> {
+    let cal = calibrate_guide_camera(
+        req.az_nudge_deg,
+        (req.az_shift_px[0], req.az_shift_px[1]),
+        req.alt_nudge_deg,
+        (req.alt_shift_px[0], req.alt_shift_px[1]),
+    )
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut g = st.lock().unwrap();
+    g.guider = Some(AutoGuider::new(g.guider_cfg.clone(), cal, req.width, req.height));
+    info!(
+        "Guide camera calibrated: {:.2}\"/px, angle {:.1}°, mirrored={}, ortho {:.1}°",
+        cal.arcsec_per_px, cal.camera_angle_deg, cal.mirrored_parity, cal.orthogonality_deg
+    );
+    Ok(Json(cal))
+}
+
+async fn api_guider_lock(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<GuiderLockReq>,
+) -> Result<Json<GuiderLockResp>, StatusCode> {
+    let mut g = st.lock().unwrap();
+    let Some(ref mut guider) = g.guider else {
+        return Err(StatusCode::PRECONDITION_FAILED);
+    };
+    let locked_stars = if let Some(stars) = req.stars {
+        guider.lock_stars(stars)
+    } else if let Some(frame) = req.frame_u8 {
+        if frame.len() < req.width * req.height {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        guider.lock_from_frame_u8(&frame, req.width, req.height)
+    } else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    info!("Autoguider locked onto {locked_stars} multi-star reference centroids");
+    Ok(Json(GuiderLockResp { locked_stars }))
+}
+
+async fn api_guider_frame(
+    State(st): State<Arc<Mutex<SharedState>>>,
+    Json(req): Json<GuiderFrameReq>,
+) -> Result<Json<GuiderTelemetry>, StatusCode> {
+    let mut g = st.lock().unwrap();
+    let Some(ref mut guider) = g.guider else {
+        return Err(StatusCode::PRECONDITION_FAILED);
+    };
+    let tel = if let Some(stars) = req.stars {
+        guider.process_stars(&stars, req.dt_s)
+    } else if let Some(frame) = req.frame_u8 {
+        if frame.len() < req.width * req.height {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        guider.process_frame_u8(&frame, req.width, req.height, req.dt_s)
+    } else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    g.pending_guide_trim = tel.trim;
+    g.last_guide_trim_utc = Some(Utc::now());
+    Ok(Json(tel))
+}
+
+async fn api_guider_stop(State(st): State<Arc<Mutex<SharedState>>>) -> StatusCode {
+    let mut g = st.lock().unwrap();
+    if let Some(ref mut guider) = g.guider {
+        guider.stop();
+    }
+    g.pending_guide_trim = GuideVelocityTrim::default();
+    g.last_guide_trim_utc = None;
+    StatusCode::OK
+}
+
+async fn api_guider_status(State(st): State<Arc<Mutex<SharedState>>>) -> Json<GuiderStatusResp> {
+    let g = st.lock().unwrap();
+    Json(GuiderStatusResp {
+        calibrated: g.guider.is_some(),
+        calibration: g.guider.as_ref().map(|gd| gd.calibration),
+        telemetry: g.guider.as_ref().and_then(|gd| gd.last_telemetry().cloned()),
+    })
 }
 
 async fn api_drone_detection(
@@ -389,8 +550,11 @@ async fn main() -> Result<()> {
         mock_ref,
         pong,
         mount: MountController::new(cfg.observer, cfg.calibration, cfg.goto),
+        guider_cfg: cfg.guider,
+        guider: None,
         drone: DroneTrackerController::new(cfg.drone),
         pending_guide_trim: GuideVelocityTrim::default(),
+        last_guide_trim_utc: None,
         last_drone_tel: None,
     }));
 
@@ -404,16 +568,24 @@ async fn main() -> Result<()> {
             if let Some(ref mock) = g.mock_ref {
                 mock.lock().unwrap().step_time(0.2);
             }
+            let now = Utc::now();
+            // Hold guide camera velocity trim smoothly between guide exposures (e.g. 0.5-2s),
+            // and safely zero trim if no guide frames arrive for > 5 seconds.
+            if let Some(ts) = g.last_guide_trim_utc {
+                if (now - ts).num_milliseconds() > 5000 {
+                    g.pending_guide_trim = GuideVelocityTrim::default();
+                    g.last_guide_trim_utc = None;
+                }
+            }
             let phase = g.mount.status().phase;
             let trim = g.pending_guide_trim;
-            g.pending_guide_trim = GuideVelocityTrim::default();
             let SharedState { ref mut mount, ref mut mcu, .. } = *g;
             match phase {
                 GotoPhase::Slewing => {
                     let _ = mount.poll_slew_complete(mcu.as_mut());
                 }
                 GotoPhase::Tracking => {
-                    if let Err(e) = mount.tick_tracking(Utc::now(), trim, mcu.as_mut()) {
+                    if let Err(e) = mount.tick_tracking(now, trim, mcu.as_mut()) {
                         error!("Tracking tick error: {e}");
                     }
                 }
@@ -440,6 +612,11 @@ async fn main() -> Result<()> {
         .route("/api/mount/goto", post(api_mount_goto))
         .route("/api/mount/plate_solve", post(api_mount_plate_solve))
         .route("/api/mount/guide_trim", post(api_mount_guide_trim))
+        .route("/api/guider/calibrate", post(api_guider_calibrate))
+        .route("/api/guider/lock", post(api_guider_lock))
+        .route("/api/guider/frame", post(api_guider_frame))
+        .route("/api/guider/stop", post(api_guider_stop))
+        .route("/api/guider/status", get(api_guider_status))
         .route("/api/drone/detection", post(api_drone_detection))
         .with_state(state);
 
