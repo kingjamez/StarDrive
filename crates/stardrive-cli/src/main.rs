@@ -89,6 +89,30 @@ enum SubCmd {
     },
     /// Print live MCU telemetry snapshot.
     Telemetry,
+    /// Guided 6-stage hardware motor bench test (safe with telescope tube removed).
+    BenchTest {
+        /// TMC2209 run current in mA (default 800 mA).
+        #[arg(long, default_value_t = 800)]
+        run_ma: u16,
+        /// TMC2209 hold current in mA (default 350 mA).
+        #[arg(long, default_value_t = 350)]
+        hold_ma: u16,
+        /// Microstepping resolution (default 64x => 12,800 microsteps/motor rev).
+        #[arg(long, default_value_t = 64)]
+        microsteps: u16,
+        /// Test move distance in microsteps per axis (default 6400 = 0.5 motor rev @ 64x).
+        #[arg(long, default_value_t = 6400)]
+        steps: i32,
+        /// Peak test velocity in microsteps/sec (default 3200 = 0.25 motor rev/s @ 64x).
+        #[arg(long, default_value_t = 3200)]
+        max_vel: u32,
+        /// Acceleration in microsteps/sec^2.
+        #[arg(long, default_value_t = 4000)]
+        accel: u32,
+        /// Use TMC2209 stealthChop silent mode (pass --stealth=false for spreadCycle).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        stealth: bool,
+    },
     /// Run a full simulated Dobsonian 15s 3D tilted-lawn self-calibration + encoder-free GoTo + tracking demo!
     DemoDobsonian,
     /// Run a full simulated 60 Hz DJI Avata 2 (27 m/s @ 50 yards) tracking demo!
@@ -327,6 +351,258 @@ fn run_demo_avata2() -> Result<()> {
     Ok(())
 }
 
+fn wait_until_idle(
+    mcu: &mut dyn McuTransport,
+    label: &str,
+    timeout_s: f64,
+) -> Result<stardrive_proto::Telemetry> {
+    let max_iters = ((timeout_s / 0.1).ceil() as usize).max(10);
+    for i in 0..max_iters {
+        thread::sleep(Duration::from_millis(100));
+        if let Response::Telemetry { telemetry, .. } = mcu.send_command(Command::GetTelemetry)? {
+            if i % 3 == 0 || telemetry.state == stardrive_proto::MotionState::Idle {
+                println!(
+                    "      [{label}] state={:?} pos=[Az:{}, Alt:{}] vel=[Az:{:+.0}, Alt:{:+.0}] sps",
+                    telemetry.state,
+                    telemetry.pos_steps[0],
+                    telemetry.pos_steps[1],
+                    telemetry.vel_sps[0],
+                    telemetry.vel_sps[1]
+                );
+            }
+            if telemetry.state == stardrive_proto::MotionState::Idle {
+                return Ok(telemetry);
+            }
+        }
+    }
+    bail!("Timed out waiting for '{label}' move to finish");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_test(
+    mcu: &mut dyn McuTransport,
+    run_ma: u16,
+    hold_ma: u16,
+    microsteps: u16,
+    steps: i32,
+    max_vel: u32,
+    accel: u32,
+    stealth: bool,
+) -> Result<()> {
+    println!("=== StarDrive Live Hardware Motor Bench Test (6 Stages) ===");
+    println!(
+        "Config: run={} mA, hold={} mA, {}x microsteps, stealth={}, test_steps={} ({:.2} motor rev), max_vel={} sps\n",
+        run_ma,
+        hold_ma,
+        microsteps,
+        stealth,
+        steps,
+        steps as f64 / (200.0 * microsteps as f64),
+        max_vel
+    );
+
+    let res = (|| -> Result<()> {
+        // Stage 1: Handshake & initial telemetry
+        println!("[1/6] Handshake & health check...");
+        let info = match mcu.send_command(Command::Ping)? {
+            Response::Pong { info, .. } => info,
+            other => bail!("Expected Pong, got {other:?}"),
+        };
+        println!(
+            "      Connected: {} | fw {}.{} | ISR {} Hz | {} axes | uptime {} ms",
+            info.board_name(),
+            info.fw_major,
+            info.fw_minor,
+            info.isr_tick_hz,
+            info.axis_count,
+            info.uptime_ms
+        );
+        let t0 = match mcu.send_command(Command::GetTelemetry)? {
+            Response::Telemetry { telemetry, .. } => telemetry,
+            other => bail!("Expected Telemetry, got {other:?}"),
+        };
+        let start_az = t0.pos_steps[0];
+        let start_alt = t0.pos_steps[1];
+        println!(
+            "      Initial telemetry: state={:?}, faults={}, endstops=0b{:04b}, pos=[Az:{}, Alt:{}]",
+            t0.state, t0.fault_flags, t0.endstop_mask, start_az, start_alt
+        );
+
+        // Stage 2: Configure TMC2209 UART (works even if 12V was switched on AFTER ESP32 boot) & enable
+        println!("[2/6] Configuring TMC2209 drivers over UART & energizing Az + Alt...");
+        for axis in 0..2u8 {
+            mcu.send_command(Command::ConfigDriver(DriverConfig {
+                axis,
+                run_ma,
+                hold_ma,
+                microsteps,
+                stealth_chop: stealth,
+            }))?;
+        }
+        mcu.send_command(Command::EnableAxes { enable_mask: 0b0011 })?;
+        println!("      Drivers enabled (mask=0b0011). Holding torque active for 1.5s...");
+        thread::sleep(Duration::from_millis(1500));
+
+        // Stage 3: Azimuth (Axis 0) forward & return
+        println!("[3/6] Axis 0 (Azimuth): +{steps} steps, pause, then return -{steps} steps...");
+        mcu.send_command(Command::MoveRel {
+            axis_mask: 0b0001,
+            delta_steps: [steps, 0, 0, 0],
+            max_vel_sps: max_vel,
+            accel_sps2: accel,
+        })?;
+        let t_az_fwd = wait_until_idle(mcu, "Az +", 20.0)?;
+        if t_az_fwd.pos_steps[0] != start_az + steps {
+            bail!(
+                "Az forward mismatch: expected {}, got {}",
+                start_az + steps,
+                t_az_fwd.pos_steps[0]
+            );
+        }
+        thread::sleep(Duration::from_millis(800));
+        mcu.send_command(Command::MoveRel {
+            axis_mask: 0b0001,
+            delta_steps: [-steps, 0, 0, 0],
+            max_vel_sps: max_vel,
+            accel_sps2: accel,
+        })?;
+        let t_az_ret = wait_until_idle(mcu, "Az -", 20.0)?;
+        if t_az_ret.pos_steps[0] != start_az {
+            bail!(
+                "Az return mismatch: expected {}, got {}",
+                start_az,
+                t_az_ret.pos_steps[0]
+            );
+        }
+        println!("      Axis 0 (Az) returned to exact start ({start_az}) ✓");
+
+        // Stage 4: Altitude (Axis 1) forward & return
+        println!("[4/6] Axis 1 (Altitude): +{steps} steps, pause, then return -{steps} steps...");
+        mcu.send_command(Command::MoveRel {
+            axis_mask: 0b0010,
+            delta_steps: [0, steps, 0, 0],
+            max_vel_sps: max_vel,
+            accel_sps2: accel,
+        })?;
+        let t_alt_fwd = wait_until_idle(mcu, "Alt +", 20.0)?;
+        if t_alt_fwd.pos_steps[1] != start_alt + steps {
+            bail!(
+                "Alt forward mismatch: expected {}, got {}",
+                start_alt + steps,
+                t_alt_fwd.pos_steps[1]
+            );
+        }
+        thread::sleep(Duration::from_millis(800));
+        mcu.send_command(Command::MoveRel {
+            axis_mask: 0b0010,
+            delta_steps: [0, -steps, 0, 0],
+            max_vel_sps: max_vel,
+            accel_sps2: accel,
+        })?;
+        let t_alt_ret = wait_until_idle(mcu, "Alt -", 20.0)?;
+        if t_alt_ret.pos_steps[1] != start_alt {
+            bail!(
+                "Alt return mismatch: expected {}, got {}",
+                start_alt,
+                t_alt_ret.pos_steps[1]
+            );
+        }
+        println!("      Axis 1 (Alt) returned to exact start ({start_alt}) ✓");
+
+        // Stage 5: Simultaneous dual-axis diagonal slew & return
+        println!("[5/6] Dual-axis simultaneous diagonal slew (+{steps}, +{steps}) & return...");
+        mcu.send_command(Command::MoveRel {
+            axis_mask: 0b0011,
+            delta_steps: [steps, steps, 0, 0],
+            max_vel_sps: max_vel,
+            accel_sps2: accel,
+        })?;
+        wait_until_idle(mcu, "Diag +", 20.0)?;
+        thread::sleep(Duration::from_millis(800));
+        mcu.send_command(Command::MoveRel {
+            axis_mask: 0b0011,
+            delta_steps: [-steps, -steps, 0, 0],
+            max_vel_sps: max_vel,
+            accel_sps2: accel,
+        })?;
+        let t_diag = wait_until_idle(mcu, "Diag -", 20.0)?;
+        if t_diag.pos_steps[0] != start_az || t_diag.pos_steps[1] != start_alt {
+            bail!(
+                "Diagonal return mismatch: expected [{start_az}, {start_alt}], got [{}, {}]",
+                t_diag.pos_steps[0],
+                t_diag.pos_steps[1]
+            );
+        }
+        println!("      Dual-axis diagonal slew returned to exact start ✓");
+
+        // Stage 6: Smooth sidereal-like continuous velocity mode + 350 ms hardware deadman watchdog test
+        println!("[6/6] Smooth sidereal velocity tracking (2.0s) + 350ms deadman watchdog test...");
+        let track_vels = [240.0, 120.0, 0.0, 0.0];
+        for step_i in 0..20 {
+            mcu.send_command(Command::SetVelocity {
+                watchdog: WatchdogMode::StrictFast,
+                vel_sps: track_vels,
+            })?;
+            thread::sleep(Duration::from_millis(100));
+            if step_i == 9 || step_i == 19 {
+                if let Response::Telemetry { telemetry, .. } =
+                    mcu.send_command(Command::GetTelemetry)?
+                {
+                    println!(
+                        "      [Track] state={:?} pos=[Az:{}, Alt:{}] vel=[Az:{:+.1}, Alt:{:+.1}] sps",
+                        telemetry.state,
+                        telemetry.pos_steps[0],
+                        telemetry.pos_steps[1],
+                        telemetry.vel_sps[0],
+                        telemetry.vel_sps[1]
+                    );
+                }
+            }
+        }
+        println!("      Simulating host disconnect (pausing 700ms without commands)...");
+        thread::sleep(Duration::from_millis(700));
+        let t_wd = match mcu.send_command(Command::GetTelemetry)? {
+            Response::Telemetry { telemetry, .. } => telemetry,
+            other => bail!("Expected Telemetry, got {other:?}"),
+        };
+        println!(
+            "      After 700ms silence: state={:?} vel=[Az:{:+.1}, Alt:{:+.1}] sps",
+            t_wd.state, t_wd.vel_sps[0], t_wd.vel_sps[1]
+        );
+        if t_wd.state != stardrive_proto::MotionState::Idle
+            || t_wd.vel_sps[0].abs() > 0.1
+            || t_wd.vel_sps[1].abs() > 0.1
+        {
+            bail!("Deadman watchdog did not halt motors cleanly! state={:?}", t_wd.state);
+        }
+        println!("      350ms deadman watchdog halted both axes automatically ✓");
+
+        // Return to start position after tracking excursion
+        let ret_az = start_az - t_wd.pos_steps[0];
+        let ret_alt = start_alt - t_wd.pos_steps[1];
+        if ret_az != 0 || ret_alt != 0 {
+            mcu.send_command(Command::MoveRel {
+                axis_mask: 0b0011,
+                delta_steps: [ret_az, ret_alt, 0, 0],
+                max_vel_sps: max_vel,
+                accel_sps2: accel,
+            })?;
+            wait_until_idle(mcu, "Home", 15.0)?;
+        }
+
+        Ok(())
+    })();
+
+    // Always release motors cleanly even if any stage fails!
+    let _ = mcu.send_command(Command::Stop { hard: false });
+    let _ = mcu.send_command(Command::EnableAxes { enable_mask: 0 });
+    println!("\nMotors safely disabled (enable_mask = 0).");
+    if res.is_ok() {
+        println!("=== ALL 6 BENCH TEST STAGES PASSED ✓ ===");
+    }
+    res
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -416,6 +692,26 @@ fn main() -> Result<()> {
         SubCmd::Telemetry => {
             let rsp = mcu.send_command(Command::GetTelemetry)?;
             println!("{rsp:#?}");
+        }
+        SubCmd::BenchTest {
+            run_ma,
+            hold_ma,
+            microsteps,
+            steps,
+            max_vel,
+            accel,
+            stealth,
+        } => {
+            run_bench_test(
+                mcu.as_mut(),
+                run_ma,
+                hold_ma,
+                microsteps,
+                steps,
+                max_vel,
+                accel,
+                stealth,
+            )?;
         }
         SubCmd::DemoDobsonian | SubCmd::DemoAvata2 => unreachable!(),
     }
