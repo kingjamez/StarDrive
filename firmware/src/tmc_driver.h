@@ -166,9 +166,11 @@ static void tmc_configure_axis(
     uint32_t ihold_irun = (uint32_t)ihold | ((uint32_t)irun << 8) | (6UL << 16);
     tmc_spi_write_reg(axis, 0x10, ihold_irun);
 
-    // TPOWERDOWN (0x11) = 10, TPWMTHRS (0x13) = 0 (stay in whisper-quiet stealthChop across all speeds!)
+    // TPOWERDOWN (0x11) = 10; TPWMTHRS (0x13) = 75 (~180 RPM @ 12MHz internal clock):
+    // stays 100% whisper-quiet stealthChop for tracking & slow/med slews, and automatically
+    // switches to high-torque spreadCycle above ~180 RPM so fast GoTo slews don't stall!
     tmc_spi_write_reg(axis, 0x11, 10UL);
-    tmc_spi_write_reg(axis, 0x13, 0UL);
+    tmc_spi_write_reg(axis, 0x13, stealth_chop ? 75UL : 0UL);
     tmc_spi_write_reg(axis, 0x15, 0UL); // THIGH = 0
 
     // PWMCONF (0x70): 35.1 kHz ultrasonic PWM (pwm_freq=1), autoscale+autograd, seeded grad/ofs
