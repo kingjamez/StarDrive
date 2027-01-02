@@ -365,6 +365,13 @@ impl MockMcu {
                 }
             }
             Command::Heartbeat => Response::Ack { seq, cmd: crate::packet::CMD_HEARTBEAT },
+            Command::ReadTmc { axis, reg } => Response::TmcReg {
+                seq,
+                axis,
+                reg,
+                ok: true,
+                value: if reg == 0x06 { 0x2100_0000 } else { 0 },
+            },
         }
     }
 }

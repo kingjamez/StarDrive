@@ -89,6 +89,8 @@ enum SubCmd {
     },
     /// Print live MCU telemetry snapshot.
     Telemetry,
+    /// Probe TMC2209 UART registers (IOIN, GSTAT, IFCNT, CHOPCONF, DRV_STATUS) on axes 0..3.
+    ProbeTmc,
     /// Guided 6-stage hardware motor bench test (safe with telescope tube removed).
     BenchTest {
         /// TMC2209 run current in mA (default 800 mA).
@@ -692,6 +694,65 @@ fn main() -> Result<()> {
         SubCmd::Telemetry => {
             let rsp = mcu.send_command(Command::GetTelemetry)?;
             println!("{rsp:#?}");
+        }
+        SubCmd::ProbeTmc => {
+            let regs: &[(u8, &str)] = &[
+                (0x00, "GCONF"),
+                (0x01, "GSTAT"),
+                (0x04, "IOIN_SPI"),
+                (0x06, "IOIN_UART"),
+                (0x6C, "CHOPCONF"),
+                (0x6F, "DRV_STATUS"),
+            ];
+            for &(mask, label) in &[(0u8, "EN=DISABLED"), (0b0011u8, "EN=ENABLED")] {
+                mcu.send_command(Command::EnableAxes { enable_mask: mask })?;
+                thread::sleep(Duration::from_millis(50));
+                println!("=== TMC Driver Probe [{label}] ===");
+                for axis in 0..4u8 {
+                    let mut got_any = false;
+                    print!("  Axis {axis}:");
+                    for &(reg, name) in regs {
+                        if let Response::TmcReg { ok, value, .. } =
+                            mcu.send_command(Command::ReadTmc { axis, reg })?
+                        {
+                            if ok {
+                                got_any = true;
+                                print!(" {name}=0x{value:08X}");
+                                if reg == 0x04 {
+                                    let ver = (value >> 24) & 0xFF;
+                                    let chip = match ver {
+                                        0x11 => "TMC2130",
+                                        0x30 => "TMC5160",
+                                        _ => "?",
+                                    };
+                                    let drv_enn = (value >> 4) & 1;
+                                    print!("({chip},ver=0x{ver:02X},ENN={drv_enn})");
+                                } else if reg == 0x06 {
+                                    let ver = (value >> 24) & 0xFF;
+                                    let enn = value & 1;
+                                    print!("(ver=0x{ver:02X},ENN={enn})");
+                                } else if reg == 0x01 {
+                                    let uv_cp = (value >> 2) & 1;
+                                    let drv_err = (value >> 1) & 1;
+                                    print!("(uv_cp={uv_cp},err={drv_err})");
+                                } else if reg == 0x6F {
+                                    let cs = (value >> 16) & 0x1F;
+                                    let stst = (value >> 31) & 1;
+                                    let ola = (value >> 29) & 1;
+                                    let olb = (value >> 30) & 1;
+                                    print!("(CS={cs},stst={stst},ola={ola},olb={olb})");
+                                }
+                            }
+                        }
+                    }
+                    if !got_any {
+                        println!(" NO REPLY");
+                    } else {
+                        println!();
+                    }
+                }
+            }
+            let _ = mcu.send_command(Command::EnableAxes { enable_mask: 0 });
         }
         SubCmd::BenchTest {
             run_ma,

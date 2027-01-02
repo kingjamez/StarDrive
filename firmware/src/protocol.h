@@ -19,12 +19,14 @@ enum SdCmd : uint8_t {
     CMD_CONFIG_TMC    = 0x07,
     CMD_GET_TELEMETRY = 0x08,
     CMD_HEARTBEAT     = 0x09,
+    CMD_READ_TMC      = 0x0A,
 };
 
 enum SdRsp : uint8_t {
     RSP_ACK       = 0x80,
     RSP_PONG      = 0x81,
     RSP_TELEMETRY = 0x88,
+    RSP_TMC_REG   = 0x8A,
     RSP_ERROR     = 0xFF,
 };
 

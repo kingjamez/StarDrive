@@ -2,8 +2,162 @@
 #include <Arduino.h>
 #include "board_config.h"
 
-// Zero-dependency TMC2209 Single-Wire UART Register Configurator.
-// Supports both BTT E3 RRF (per-axis single-wire GPIO UART) and FYSETC E4 (shared Serial2 UART).
+// Zero-dependency Trinamic Driver Configurator:
+// - TMC2209 Single-Wire UART (BTT E3 RRF per-axis GPIO bitbang; FYSETC E4 / MaxESP4 shared Serial2)
+// - TMC2130 / TMC5160 40-bit SPI Mode 3 (OnStep MaxESP3 soft-SPI MOSI=13, SCK=14, MISO=4, CS=23/5)
+
+static uint8_t tmc_microsteps_to_mres(uint16_t usteps) {
+    switch (usteps) {
+        case 256: return 0;
+        case 128: return 1;
+        case 64:  return 2;
+        case 32:  return 3;
+        case 16:  return 4;
+        case 8:   return 5;
+        case 4:   return 6;
+        case 2:   return 7;
+        default:  return 8; // full step
+    }
+}
+
+static uint8_t tmc_ma_to_cs(uint16_t ma, bool vsense, float rsense_ohm, bool add_internal_20mohm) {
+    // TMC2209/TMC2130: I_rms = ((CS + 1) / 32) * (V_fs / (R_sense + 0.02)) * (1 / sqrt(2))
+    // TMC5160:         I_rms = ((CS + 1) / 32) * (0.325 / R_sense) * (1 / sqrt(2))
+    float vfs = vsense ? 0.180f : 0.325f;
+    float r_eff = rsense_ohm + (add_internal_20mohm ? 0.02f : 0.0f);
+    float cs_f = ((float)ma / 1000.0f) * 1.41421356f * r_eff * 32.0f / vfs - 1.0f;
+    int cs = (int)(cs_f + 0.5f);
+    if (cs < 0) cs = 0;
+    if (cs > 31) cs = 31;
+    return (uint8_t)cs;
+}
+
+#if defined(STARDRIVE_TMC_SPI) && STARDRIVE_TMC_SPI
+
+// --- TMC2130 / TMC5160 40-bit Software SPI (Mode 3: CPOL=1, CPHA=1) ---
+
+static uint8_t tmc_spi_transfer40(uint8_t cs_pin, uint8_t addr_byte, uint32_t tx_data, uint32_t* rx_data) {
+    uint8_t rx_status = 0;
+    uint32_t rx = 0;
+
+    digitalWrite(STARDRIVE_TMC_SPI_SCK_PIN, HIGH);
+    digitalWrite(cs_pin, LOW);
+    delayMicroseconds(5);
+
+    for (int i = 7; i >= 0; --i) {
+        digitalWrite(STARDRIVE_TMC_SPI_SCK_PIN, LOW);
+        digitalWrite(STARDRIVE_TMC_SPI_MOSI_PIN, (addr_byte >> i) & 1);
+        delayMicroseconds(5);
+        digitalWrite(STARDRIVE_TMC_SPI_SCK_PIN, HIGH);
+        if (digitalRead(STARDRIVE_TMC_SPI_MISO_PIN)) {
+            rx_status |= (1U << i);
+        }
+        delayMicroseconds(5);
+    }
+
+    for (int i = 31; i >= 0; --i) {
+        digitalWrite(STARDRIVE_TMC_SPI_SCK_PIN, LOW);
+        digitalWrite(STARDRIVE_TMC_SPI_MOSI_PIN, (tx_data >> i) & 1UL);
+        delayMicroseconds(5);
+        digitalWrite(STARDRIVE_TMC_SPI_SCK_PIN, HIGH);
+        if (digitalRead(STARDRIVE_TMC_SPI_MISO_PIN)) {
+            rx |= (1UL << i);
+        }
+        delayMicroseconds(5);
+    }
+
+    digitalWrite(cs_pin, HIGH);
+    delayMicroseconds(10);
+    if (rx_data) *rx_data = rx;
+    return rx_status;
+}
+
+static void tmc_spi_write_reg(uint8_t axis, uint8_t reg, uint32_t value) {
+    if (axis >= STARDRIVE_AXIS_COUNT) return;
+    int8_t cs = AXIS_TMC_CS_PIN[axis];
+    if (cs < 0) return;
+    uint32_t dummy = 0;
+    tmc_spi_transfer40((uint8_t)cs, reg | 0x80, value, &dummy);
+}
+
+static bool tmc_read_reg(uint8_t axis, uint8_t reg, uint32_t* out_val) {
+    *out_val = 0;
+    if (axis >= STARDRIVE_AXIS_COUNT) return false;
+    int8_t cs = AXIS_TMC_CS_PIN[axis];
+    if (cs < 0) return false;
+    uint32_t dummy = 0;
+    uint32_t val = 0;
+    // Trinamic SPI read is pipelined: 1st transfer latches register address, 2nd clocks out value
+    tmc_spi_transfer40((uint8_t)cs, reg & 0x7F, 0, &dummy);
+    uint8_t st = tmc_spi_transfer40((uint8_t)cs, reg & 0x7F, 0, &val);
+    if ((st == 0x00 && val == 0x00000000UL) || (st == 0xFF && val == 0xFFFFFFFFUL)) {
+        return false;
+    }
+    *out_val = val;
+    return true;
+}
+
+static void tmc_init_bus() {
+    pinMode(STARDRIVE_TMC_SPI_MOSI_PIN, OUTPUT);
+    pinMode(STARDRIVE_TMC_SPI_SCK_PIN, OUTPUT);
+    pinMode(STARDRIVE_TMC_SPI_MISO_PIN, INPUT);
+    digitalWrite(STARDRIVE_TMC_SPI_MOSI_PIN, LOW);
+    digitalWrite(STARDRIVE_TMC_SPI_SCK_PIN, HIGH); // Mode 3 idle HIGH
+    for (uint8_t i = 0; i < STARDRIVE_AXIS_COUNT; ++i) {
+        if (AXIS_TMC_CS_PIN[i] >= 0) {
+            pinMode(AXIS_TMC_CS_PIN[i], OUTPUT);
+            digitalWrite(AXIS_TMC_CS_PIN[i], HIGH);
+        }
+    }
+}
+
+static void tmc_configure_axis(
+    uint8_t axis,
+    uint16_t run_ma,
+    uint16_t hold_ma,
+    uint16_t microsteps,
+    bool stealth_chop
+) {
+    if (axis >= STARDRIVE_AXIS_COUNT) return;
+    if (AXIS_TMC_CS_PIN[axis] < 0) return;
+
+    // Auto-detect TMC5160 (IOIN version 0x30) vs TMC2130 (IOIN version 0x11)
+    uint32_t ioin = 0;
+    bool got_ioin = tmc_read_reg(axis, 0x04, &ioin);
+    uint8_t ver = got_ioin ? (uint8_t)((ioin >> 24) & 0xFF) : 0x11;
+    bool is_5160 = (ver == 0x30);
+
+    bool vsense = (!is_5160) && (run_ma <= 1050);
+    float rsense = is_5160 ? 0.075f : STARDRIVE_TMC_RSENSE_OHM;
+    uint8_t irun = tmc_ma_to_cs(run_ma, vsense, rsense, !is_5160);
+    uint8_t ihold = tmc_ma_to_cs(hold_ma, vsense, rsense, !is_5160);
+    uint8_t mres = tmc_microsteps_to_mres(microsteps);
+
+    // GCONF (0x00): bit 2 = en_pwm_mode (1 = stealthChop on TMC2130/TMC5160)
+    uint32_t gconf = stealth_chop ? (1UL << 2) : 0UL;
+    tmc_spi_write_reg(axis, 0x00, gconf);
+
+    // IHOLD_IRUN (0x10): IHOLD[4:0], IRUN[12:8], IHOLDDELAY[19:16]=6
+    uint32_t ihold_irun = (uint32_t)ihold | ((uint32_t)irun << 8) | (6UL << 16);
+    tmc_spi_write_reg(axis, 0x10, ihold_irun);
+
+    // TPOWERDOWN (0x11) & TPWMTHRS (0x13)
+    tmc_spi_write_reg(axis, 0x11, 10UL);
+    tmc_spi_write_reg(axis, 0x13, 500UL);
+
+    // PWMCONF (0x70): Trinamic datasheet defaults for smooth stealthChop
+    uint32_t pwmconf = is_5160 ? 0xC40C001EUL : 0x00050480UL;
+    tmc_spi_write_reg(axis, 0x70, pwmconf);
+
+    // CHOPCONF (0x6C): toff=4, hstrt=5, hend=0, tbl=2, vsense (bit 17), mres[27:24], intpol=1 (bit 28)
+    uint32_t chopconf = 4UL | (5UL << 4) | (2UL << 15) | ((uint32_t)mres << 24) | (1UL << 28);
+    if (vsense) chopconf |= (1UL << 17);
+    tmc_spi_write_reg(axis, 0x6C, chopconf);
+}
+
+#else
+
+// --- TMC2209 Single-Wire UART ---
 
 static inline uint8_t tmc_crc8(const uint8_t* data, uint8_t len) {
     uint8_t crc = 0;
@@ -66,30 +220,6 @@ static void tmc2209_write_reg(uint8_t axis, uint8_t reg, uint32_t value) {
 #endif
 }
 
-static uint8_t tmc2209_microsteps_to_mres(uint16_t usteps) {
-    switch (usteps) {
-        case 256: return 0;
-        case 128: return 1;
-        case 64:  return 2;
-        case 32:  return 3;
-        case 16:  return 4;
-        case 8:   return 5;
-        case 4:   return 6;
-        case 2:   return 7;
-        default:  return 8; // full step
-    }
-}
-
-static uint8_t tmc2209_ma_to_cs(uint16_t ma, bool vsense) {
-    // I_rms = ((CS + 1) / 32) * (V_fs / (R_sense + 0.02)) * (1 / sqrt(2))
-    float vfs = vsense ? 0.180f : 0.325f;
-    float cs_f = ((float)ma / 1000.0f) * 1.41421356f * (STARDRIVE_TMC_RSENSE_OHM + 0.02f) * 32.0f / vfs - 1.0f;
-    int cs = (int)(cs_f + 0.5f);
-    if (cs < 0) cs = 0;
-    if (cs > 31) cs = 31;
-    return (uint8_t)cs;
-}
-
 static void tmc_init_bus() {
 #if STARDRIVE_TMC_SHARED_HW_UART
     Serial2.begin(115200, SERIAL_8N1, STARDRIVE_TMC_UART_RX_PIN, STARDRIVE_TMC_UART_TX_PIN);
@@ -105,9 +235,9 @@ static void tmc_configure_axis(
 ) {
     if (axis >= STARDRIVE_AXIS_COUNT) return;
     bool vsense = (run_ma <= 1050);
-    uint8_t irun = tmc2209_ma_to_cs(run_ma, vsense);
-    uint8_t ihold = tmc2209_ma_to_cs(hold_ma, vsense);
-    uint8_t mres = tmc2209_microsteps_to_mres(microsteps);
+    uint8_t irun = tmc_ma_to_cs(run_ma, vsense, STARDRIVE_TMC_RSENSE_OHM, true);
+    uint8_t ihold = tmc_ma_to_cs(hold_ma, vsense, STARDRIVE_TMC_RSENSE_OHM, true);
+    uint8_t mres = tmc_microsteps_to_mres(microsteps);
 
     // GCONF (0x00): I_scale_analog=0, pdn_disable=1 (bit 6), mstep_reg_select=1 (bit 7),
     // en_spreadCycle (bit 2) = !stealth_chop, multistep_filt=1 (bit 8)
@@ -124,3 +254,51 @@ static void tmc_configure_axis(
     if (vsense) chopconf |= (1UL << 17);
     tmc2209_write_reg(axis, 0x6C, chopconf);
 }
+
+static bool tmc_read_reg(uint8_t axis, uint8_t reg, uint32_t* out_val) {
+    *out_val = 0;
+#if STARDRIVE_TMC_SHARED_HW_UART
+    if (axis >= STARDRIVE_AXIS_COUNT) return false;
+    uint8_t req[4];
+    req[0] = 0x05;
+    req[1] = AXIS_TMC_ADDR[axis] & 0x03;
+    req[2] = reg & 0x7F;
+    req[3] = tmc_crc8(req, 3);
+
+    while (Serial2.available() > 0) {
+        (void)Serial2.read();
+    }
+    Serial2.write(req, 4);
+    Serial2.flush();
+
+    uint8_t rx[32];
+    size_t n = 0;
+    uint32_t start = millis();
+    while ((uint32_t)(millis() - start) < 25UL && n < sizeof(rx)) {
+        while (Serial2.available() > 0 && n < sizeof(rx)) {
+            rx[n++] = (uint8_t)Serial2.read();
+        }
+        if (n >= 8) {
+            for (size_t i = 0; i + 8 <= n; ++i) {
+                if (rx[i] == 0x05 && rx[i + 1] == 0xFF && rx[i + 2] == (reg & 0x7F)) {
+                    if (tmc_crc8(&rx[i], 7) == rx[i + 7]) {
+                        *out_val = ((uint32_t)rx[i + 3] << 24)
+                                 | ((uint32_t)rx[i + 4] << 16)
+                                 | ((uint32_t)rx[i + 5] << 8)
+                                 | ((uint32_t)rx[i + 6]);
+                        return true;
+                    }
+                }
+            }
+        }
+        delayMicroseconds(200);
+    }
+    return false;
+#else
+    (void)axis;
+    (void)reg;
+    return false;
+#endif
+}
+
+#endif

@@ -145,6 +145,19 @@ static size_t handle_decoded_command(const uint8_t* payload, size_t len, uint8_t
             rsp_payload[3] = cmd;
             return 4;
         }
+        case CMD_READ_TMC: {
+            if (body_len < 2) break;
+            uint8_t ax = body[0];
+            uint8_t reg = body[1];
+            uint32_t val = 0;
+            bool ok = tmc_read_reg(ax, reg, &val);
+            rsp_payload[2] = RSP_TMC_REG;
+            rsp_payload[3] = ax;
+            rsp_payload[4] = reg;
+            rsp_payload[5] = ok ? 1 : 0;
+            sd_write_u32(rsp_payload + 6, val);
+            return 10;
+        }
         default:
             break;
     }

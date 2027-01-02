@@ -16,10 +16,12 @@ pub const CMD_SET_LIMITS: u8 = 0x06;
 pub const CMD_CONFIG_TMC: u8 = 0x07;
 pub const CMD_GET_TELEMETRY: u8 = 0x08;
 pub const CMD_HEARTBEAT: u8 = 0x09;
+pub const CMD_READ_TMC: u8 = 0x0A;
 
 pub const RSP_ACK: u8 = 0x80;
 pub const RSP_PONG: u8 = 0x81;
 pub const RSP_TELEMETRY: u8 = 0x88;
+pub const RSP_TMC_REG: u8 = 0x8A;
 pub const RSP_ERROR: u8 = 0xFF;
 
 /// Watchdog profile enforced by the MCU when the host stops sending packets.
@@ -110,6 +112,7 @@ pub enum Command {
     ConfigDriver(DriverConfig),
     GetTelemetry,
     Heartbeat,
+    ReadTmc { axis: u8, reg: u8 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +133,7 @@ impl PongInfo {
             3 => "MKS TinyBee (ESP32)",
             4 => "BigTreeTech SKR Pico (RP2040)",
             5 => "OnStep MaxESP4 (ESP32)",
+            6 => "OnStep MaxESP3 (ESP32 + TMC SPI)",
             99 => "StarDrive Physics MockMCU",
             _ => "Unknown StarDrive MCU",
         }
@@ -153,6 +157,13 @@ pub enum Response {
     Ack { seq: u8, cmd: u8 },
     Pong { seq: u8, info: PongInfo },
     Telemetry { seq: u8, telemetry: Telemetry },
+    TmcReg {
+        seq: u8,
+        axis: u8,
+        reg: u8,
+        ok: bool,
+        value: u32,
+    },
     Error { seq: u8, code: u8 },
 }
 
@@ -222,6 +233,11 @@ impl Command {
             }
             Command::GetTelemetry => buf.push(CMD_GET_TELEMETRY),
             Command::Heartbeat => buf.push(CMD_HEARTBEAT),
+            Command::ReadTmc { axis, reg } => {
+                buf.push(CMD_READ_TMC);
+                buf.push(axis);
+                buf.push(reg);
+            }
         }
         buf
     }
@@ -312,6 +328,15 @@ impl Command {
             }
             CMD_GET_TELEMETRY => Command::GetTelemetry,
             CMD_HEARTBEAT => Command::Heartbeat,
+            CMD_READ_TMC => {
+                if body.len() < 2 {
+                    bail!("READ_TMC payload too short");
+                }
+                Command::ReadTmc {
+                    axis: body[0],
+                    reg: body[1],
+                }
+            }
             other => bail!("unknown command 0x{other:02X}"),
         };
         Ok((seq, parsed))
@@ -352,6 +377,20 @@ impl Response {
                 for v in telemetry.vel_sps {
                     buf.extend_from_slice(&sps_to_q16(v).to_le_bytes());
                 }
+            }
+            Response::TmcReg {
+                seq,
+                axis,
+                reg,
+                ok,
+                value,
+            } => {
+                buf.push(seq);
+                buf.push(RSP_TMC_REG);
+                buf.push(axis);
+                buf.push(reg);
+                buf.push(if ok { 1 } else { 0 });
+                buf.extend_from_slice(&value.to_le_bytes());
             }
             Response::Error { seq, code } => {
                 buf.push(seq);
@@ -424,6 +463,18 @@ impl Response {
                         pos_steps,
                         vel_sps,
                     },
+                })
+            }
+            RSP_TMC_REG => {
+                if body.len() < 7 {
+                    bail!("TMC_REG payload too short");
+                }
+                Ok(Response::TmcReg {
+                    seq,
+                    axis: body[0],
+                    reg: body[1],
+                    ok: body[2] != 0,
+                    value: u32::from_le_bytes(body[3..7].try_into().unwrap()),
                 })
             }
             RSP_ERROR => {
