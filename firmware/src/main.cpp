@@ -10,6 +10,82 @@
   static WiFiUDP g_udp;
 #endif
 
+#if defined(ESP32) && defined(STARDRIVE_ENABLE_BLE) && STARDRIVE_ENABLE_BLE
+  #include <BLEDevice.h>
+  #include <BLEServer.h>
+  #include <BLEUtils.h>
+  #include <BLE2902.h>
+
+  // Nordic UART Service (NUS) UUIDs for universal iOS CoreBluetooth / nRF Connect compatibility
+  static const char* SD_BLE_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
+  static const char* SD_BLE_RX_CHAR_UUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
+  static const char* SD_BLE_TX_CHAR_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
+
+  static BLEServer*         g_ble_server = nullptr;
+  static BLECharacteristic* g_ble_tx_char = nullptr;
+  static volatile bool      g_ble_connected = false;
+  static volatile bool      g_ble_needs_restart_adv = false;
+
+  // Lock-free single-slot Core 0 (BLE) -> Core 1 (loop) mailbox
+  static uint8_t            g_ble_rx_buf[160];
+  static volatile size_t    g_ble_rx_len = 0;
+  static volatile bool      g_ble_rx_ready = false;
+
+  class StarDriveBleServerCallbacks : public BLEServerCallbacks {
+      void onConnect(BLEServer* /*pServer*/) override {
+          g_ble_connected = true;
+      }
+      void onDisconnect(BLEServer* /*pServer*/) override {
+          g_ble_connected = false;
+          g_ble_needs_restart_adv = true;
+      }
+  };
+
+  class StarDriveBleRxCallbacks : public BLECharacteristicCallbacks {
+      void onWrite(BLECharacteristic* pCharacteristic) override {
+          std::string val = pCharacteristic->getValue();
+          if (val.empty() || val.size() > sizeof(g_ble_rx_buf)) return;
+          if (g_ble_rx_ready) return;
+          memcpy(g_ble_rx_buf, val.data(), val.size());
+          g_ble_rx_len = val.size();
+          g_ble_rx_ready = true;
+      }
+  };
+
+  static StarDriveBleServerCallbacks g_ble_server_cb;
+  static StarDriveBleRxCallbacks     g_ble_rx_cb;
+
+  static void sd_ble_init() {
+      BLEDevice::init(STARDRIVE_WIFI_AP_SSID);
+      BLEDevice::setMTU(185);
+      g_ble_server = BLEDevice::createServer();
+      g_ble_server->setCallbacks(&g_ble_server_cb);
+
+      BLEService* service = g_ble_server->createService(SD_BLE_SERVICE_UUID);
+
+      g_ble_tx_char = service->createCharacteristic(
+          SD_BLE_TX_CHAR_UUID,
+          BLECharacteristic::PROPERTY_NOTIFY
+      );
+      g_ble_tx_char->addDescriptor(new BLE2902());
+
+      BLECharacteristic* rx_char = service->createCharacteristic(
+          SD_BLE_RX_CHAR_UUID,
+          BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+      );
+      rx_char->setCallbacks(&g_ble_rx_cb);
+
+      service->start();
+
+      BLEAdvertising* adv = BLEDevice::getAdvertising();
+      adv->addServiceUUID(SD_BLE_SERVICE_UUID);
+      adv->setScanResponse(true);
+      adv->setMinPreferred(0x06);
+      adv->setMaxPreferred(0x12);
+      BLEDevice::startAdvertising();
+  }
+#endif
+
 static StepperEngine g_engine;
 static uint8_t g_serial_rx[160];
 static size_t  g_serial_rx_len = 0;
@@ -183,9 +259,9 @@ void setup() {
     g_engine.init();
     tmc_init_bus();
 
-    // Configure safe default TMC2209 parameters on all 4 axes (800mA run, 350mA hold, 64x stealthChop)
+    // Configure safe default TMC parameters on all axes (800mA run, 350mA hold, 16x w/ 256x intpol stealthChop)
     for (uint8_t i = 0; i < STARDRIVE_AXIS_COUNT; ++i) {
-        tmc_configure_axis(i, 800, 350, 64, true);
+        tmc_configure_axis(i, 800, 350, 16, true);
     }
 
     // Start deterministic 50 kHz hardware timer ISR
@@ -201,11 +277,16 @@ void setup() {
     timerAlarmEnable(g_step_timer);
 #endif
 
-    // Optional native ESP32 SoftAP + UDP transport for Pi-free iPhone travel mode!
+    // Optional native ESP32 SoftAP + UDP transport (backup for Pi-free iPhone travel mode)
 #if defined(ESP32) && defined(STARDRIVE_ENABLE_WIFI_UDP) && STARDRIVE_ENABLE_WIFI_UDP
     WiFi.mode(WIFI_AP);
     WiFi.softAP(STARDRIVE_WIFI_AP_SSID, STARDRIVE_WIFI_AP_PASS);
     g_udp.begin(STARDRIVE_UDP_PORT);
+#endif
+
+    // Native ESP32 BLE GATT UART transport (primary Pi-free iPhone CoreBluetooth link!)
+#if defined(ESP32) && defined(STARDRIVE_ENABLE_BLE) && STARDRIVE_ENABLE_BLE
+    sd_ble_init();
 #endif
 
     g_last_1khz_us = micros();
@@ -251,6 +332,35 @@ void loop() {
                 g_udp.beginPacket(g_udp.remoteIP(), g_udp.remotePort());
                 g_udp.write(tx, tx_len);
                 g_udp.endPacket();
+            }
+        }
+    }
+#endif
+
+    // 4. Service ESP32 BLE GATT frames (primary Pi-free iPhone CoreBluetooth mode)
+#if defined(ESP32) && defined(STARDRIVE_ENABLE_BLE) && STARDRIVE_ENABLE_BLE
+    if (g_ble_needs_restart_adv) {
+        g_ble_needs_restart_adv = false;
+        BLEDevice::startAdvertising();
+    }
+    if (g_ble_rx_ready) {
+        uint8_t local_rx[160];
+        size_t local_len = g_ble_rx_len;
+        if (local_len > sizeof(local_rx)) local_len = sizeof(local_rx);
+        memcpy(local_rx, g_ble_rx_buf, local_len);
+        g_ble_rx_ready = false;
+
+        const uint8_t* ptr = local_rx;
+        while (local_len > 0 && ptr[0] == 0x00) {
+            ptr++;
+            local_len--;
+        }
+        if (local_len > 0) {
+            uint8_t tx[160];
+            size_t tx_len = process_wire_frame(ptr, local_len, tx);
+            if (tx_len > 0 && g_ble_connected && g_ble_tx_char != nullptr) {
+                g_ble_tx_char->setValue(tx, tx_len);
+                g_ble_tx_char->notify();
             }
         }
     }

@@ -17,8 +17,8 @@
 #define STARDRIVE_ISR_TICK_HZ   50000UL
 #define STARDRIVE_SHARED_DIR    1
 
-static const uint8_t AXIS_STEP_PIN[4]    = { 18, 27, 2,  19 };
-static const uint8_t AXIS_DIR_PIN[4]     = { 0,  26, 15, 15 };
+static const uint8_t DRAM_ATTR AXIS_STEP_PIN[4] = { 18, 27, 2,  19 };
+static const uint8_t DRAM_ATTR AXIS_DIR_PIN[4]  = { 0,  26, 15, 15 };
 static const uint8_t AXIS_EN_PIN[4]      = { 12, 12, 12, 12 }; // Shared active LOW enable on GPIO 12
 static const int8_t  AXIS_TMC_CS_PIN[4]  = { 23, 5,  -1, -1 }; // SPI CS: Axis0=23, Axis1=5
 static const int8_t  AXIS_ENDSTOP_PIN[4] = { -1, -1, 39, -1 }; // Limit=39 (21/22 are I2C/Home)
